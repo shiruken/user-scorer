@@ -1,4 +1,4 @@
-import { Comment, Context, JobContext, JSONObject, MenuItemOnPressEvent, ScheduledJobEvent, TriggerContext } from "@devvit/public-api";
+import { Context, JobContext, JSONObject, MenuItemOnPressEvent, ScheduledJobEvent, TriggerContext } from "@devvit/public-api";
 import { CommentSubmit, ModAction } from "@devvit/protos";
 import { DELAY_MODACTION_BY, HISTOGRAM_MAX_BAR_LENGTH, MIN_NUM_COMMENTS } from "./constants.js";
 import { calculateScore, formatScore } from "./scorer.js";
@@ -7,8 +7,8 @@ import { getHistogram, getUserData, initUserData, storeComments, storeRemovedCom
 import { logger } from "./logger.js";
 import { UserData } from "./types.js";
 
-const REMOVE_ATTEMPTS = 2;
-const REMOVE_RETRY_DELAY_MS = 1000;
+const ACTION_ATTEMPTS = 2;
+const ACTION_RETRY_DELAY_MS = 1000;
 const RECENT_COMMENT_DELAY_WINDOW_MS = 60_000;
 const AUTO_DELAY_MODERATORS = new Set(["automoderator", "reddit"]);
 const TRACKED_MOD_ACTIONS = new Set(["removecomment", "spamcomment", "approvecomment"]);
@@ -47,25 +47,27 @@ function isRecentComment(createdAt: number | undefined): boolean {
 }
 
 /**
- * Remove a comment with one retry on transient Reddit API errors
+ * Execute a comment moderation action (`remove` or `filter`) with one retry on transient Reddit API errors
  */
-async function removeCommentWithRetry(
-  commentAPI: Comment,
+async function retryCommentAction(
+  labels: { past: string; gerund: string },
+  commentId: string,
   username: string,
-  score: number
+  score: number,
+  action: () => Promise<void>
 ): Promise<void> {
-  for (let attempt = 1; attempt <= REMOVE_ATTEMPTS; attempt++) {
+  for (let attempt = 1; attempt <= ACTION_ATTEMPTS; attempt++) {
     try {
-      await commentAPI.remove();
-      logger.comment.info(`u/${username}: Removed ${commentAPI.id} (score=${score})`);
+      await action();
+      logger.comment.info(`u/${username}: ${labels.past} ${commentId} (score=${score})`);
       return;
     } catch (e) {
       logger.comment.error(
-        `u/${username}: Error removing ${commentAPI.id} (attempt ${attempt}/${REMOVE_ATTEMPTS})`,
+        `u/${username}: Error ${labels.gerund} ${commentId} (attempt ${attempt}/${ACTION_ATTEMPTS})`,
         e
       );
-      if (attempt < REMOVE_ATTEMPTS) {
-        await new Promise((resolve) => setTimeout(resolve, REMOVE_RETRY_DELAY_MS));
+      if (attempt < ACTION_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, ACTION_RETRY_DELAY_MS));
       }
     }
   }
@@ -106,7 +108,7 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
   const flag_ignored = parseIgnoredMods(settings.ignoredMods).size > 0 ? "*" : "";
 
   // Action comment, if enabled and eligible
-  if (settings.reportComments || settings.removeComments) {
+  if (settings.reportComments || settings.filterComments || settings.removeComments) {
     if (data.comment_ids.length >= MIN_NUM_COMMENTS) {
       // Recalculate score if app settings were changed since last scoring
       if (settings.numComments !== data.numComments_for_score) {
@@ -115,31 +117,53 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
       }
 
       const shouldReport = settings.reportComments && data.score >= settings.reportThreshold;
+      const shouldFilter = settings.filterComments && data.score >= settings.filterThreshold;
       const shouldRemove = settings.removeComments && data.score >= settings.removeThreshold;
 
-      if (shouldReport || shouldRemove) {
+      if (shouldReport || shouldFilter || shouldRemove) {
         const commentAPI = await context.reddit.getCommentById(comment.id);
-
-        // Report
-        if (shouldReport) {
+        let actionReason = "";
+        if (shouldReport || shouldFilter) {
           const score_fmt = formatScore(data.score, 2);
           const num_recent_comments = Math.min(data.comment_ids.length, settings.numComments);
           const num_recent_removed = Math.round(num_recent_comments * data.score);
+          actionReason =
+            `Bad User Score (${score_fmt}: ${num_recent_removed}${flag_ignored} ` +
+            `of ${num_recent_comments} recent comments removed)`;
+        }
+
+        // Report
+        if (shouldReport) {
           await context.reddit
-            .report(commentAPI, {
-              reason: `Bad User Score (${score_fmt}: ${num_recent_removed}${flag_ignored} ` +
-                      `of ${num_recent_comments} recent comments removed)`,
-            })
+            .report(commentAPI, { reason: actionReason })
             .then(() => logger.comment.info(`u/${user.name}: Reported ${commentAPI.id} (score=${data.score})`))
             .catch((e) => logger.comment.error(`u/${user.name}: Error reporting ${commentAPI.id}`, e));
         }
 
-        // Remove
+        // Remove (takes precedence over filter when both trigger)
         if (shouldRemove) {
           if (!commentAPI.removed && !commentAPI.spam) {
-            await removeCommentWithRetry(commentAPI, user.name, data.score);
+            await retryCommentAction(
+              { past: "Removed", gerund: "removing" },
+              commentAPI.id,
+              user.name,
+              data.score,
+              () => commentAPI.remove()
+            );
           } else {
             logger.comment.debug(`u/${user.name}: ${commentAPI.id} is already removed, skipping`);
+          }
+        } else if (shouldFilter) {
+          if (!commentAPI.removed && !commentAPI.spam) {
+            await retryCommentAction(
+              { past: "Filtered", gerund: "filtering" },
+              commentAPI.id,
+              user.name,
+              data.score,
+              () => commentAPI.filter({ reason: actionReason })
+            );
+          } else {
+            logger.comment.debug(`u/${user.name}: ${commentAPI.id} is already removed, skipping filter`);
           }
         }
       }
@@ -491,6 +515,9 @@ export async function generateReport(_event: MenuItemOnPressEvent, context: Cont
     `* Number of Comments: ${settings.numComments}\n` +
     `* Comment Reporting: ${
       settings.reportComments ? `Enabled (${formatScore(settings.reportThreshold, 3)} threshold)` : "Disabled"
+    }\n` +
+    `* Comment Filtering: ${
+      settings.filterComments ? `Enabled (${formatScore(settings.filterThreshold, 3)} threshold)` : "Disabled"
     }\n` +
     `* Comment Removal: ${
       settings.removeComments ? `Enabled (${formatScore(settings.removeThreshold, 3)} threshold)` : "Disabled"

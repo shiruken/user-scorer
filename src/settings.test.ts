@@ -18,10 +18,11 @@ function findNamedField(name: string): NamedFormField | undefined {
 
 describe("settings", () => {
   it("defines the expected configuration fields and defaults", () => {
-    expect(settings).toHaveLength(4);
+    expect(settings).toHaveLength(5);
     expect(settings.map((field) => field.label)).toEqual([
       `Number of Comments [${MIN_NUM_COMMENTS}-${MAX_ITEMS}]`,
       "Comment Reporting",
+      "Comment Filtering",
       "Comment Removal",
       "Ignored Moderators",
     ]);
@@ -40,6 +41,16 @@ describe("settings", () => {
     expect(reportThreshold).toBeDefined();
     expect(reportThreshold?.type).toBe("number");
     expect(reportThreshold?.defaultValue).toBe(0.4);
+
+    const filterComments = findNamedField("filterComments");
+    expect(filterComments).toBeDefined();
+    expect(filterComments?.type).toBe("boolean");
+    expect(filterComments?.defaultValue).toBe(false);
+
+    const filterThreshold = findNamedField("filterThreshold");
+    expect(filterThreshold).toBeDefined();
+    expect(filterThreshold?.type).toBe("number");
+    expect(filterThreshold?.defaultValue).toBe(0.5);
 
     const removeComments = findNamedField("removeComments");
     expect(removeComments).toBeDefined();
@@ -103,7 +114,7 @@ describe("settings", () => {
   describe("validateThreshold", () => {
     const dummyContext = {} as Devvit.Context;
 
-    for (const fieldName of ["reportThreshold", "removeThreshold"] as const) {
+    for (const fieldName of ["reportThreshold", "filterThreshold", "removeThreshold"] as const) {
       describe(fieldName, () => {
         const field = findNamedField(fieldName);
         const validator = field && "onValidate" in field ? field.onValidate : undefined;
@@ -165,6 +176,8 @@ describe("settings", () => {
         numComments: 15,
         reportComments: true,
         reportThreshold: 0.3,
+        filterComments: true,
+        filterThreshold: 0.5,
         removeComments: true,
         removeThreshold: 0.7,
         ignoredMods: "AutoModerator",

@@ -8,6 +8,10 @@ export type AppSettings = {
   reportComments: boolean;
   /** Report comments with User Score greater than or equal to this value */
   reportThreshold: number;
+  /** Enable filtering of comments that exceed Filter Threshold */
+  filterComments: boolean;
+  /** Filter comments with User Score greater than or equal to this value */
+  filterThreshold: number;
   /** Enable removing of comments that exceed Remove Threshold */
   removeComments: boolean;
   /** Remove comments with User Score greater than or equal to this value */

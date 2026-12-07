@@ -28,6 +28,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   numComments: 10,
   reportComments: true,
   reportThreshold: 0.4,
+  filterComments: false,
+  filterThreshold: 0.5,
   removeComments: false,
   removeThreshold: 0.6,
   ignoredMods: "",
@@ -51,6 +53,7 @@ function makeMockCommentAPI(overrides: Record<string, unknown> = {}) {
     removed: false,
     spam: false,
     remove: vi.fn().mockResolvedValue(undefined),
+    filter: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   };
 }
@@ -350,6 +353,126 @@ describe("handlers", () => {
 
       expect(reddit.report).toHaveBeenCalledTimes(1);
       expect(commentAPI.remove).toHaveBeenCalledTimes(1);
+      expect(commentAPI.filter).not.toHaveBeenCalled();
+    });
+
+    it("filters comment to Mod Queue when filterComments is enabled and score >= filterThreshold", async () => {
+      const existing: UserData = {
+        id: "t2_user1",
+        name: "testuser",
+        comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
+        removed_comment_ids: ["t1_1", "t1_2", "t1_3"],
+        score: 0.6,
+        numComments_for_score: 10,
+      };
+      const { context, reddit, commentAPI } = createMockContext({
+        settings: {
+          reportComments: false,
+          filterComments: true,
+          filterThreshold: 0.5,
+          removeComments: false,
+          ignoredMods: "AutoModerator",
+        },
+        userHashes: { testuser: makeHashFromUserData(existing) },
+      });
+
+      await onCommentSubmit(makeCommentSubmitEvent(), context);
+
+      expect(reddit.report).not.toHaveBeenCalled();
+      expect(commentAPI.remove).not.toHaveBeenCalled();
+      expect(commentAPI.filter).toHaveBeenCalledWith({
+        reason: "Bad User Score (0.6: 3* of 5 recent comments removed)",
+      });
+      expect(console.info).toHaveBeenCalledWith("[comment] u/testuser: Filtered t1_new (score=0.6)");
+    });
+
+    it("prefers remove over filter when both filterComments and removeComments trigger", async () => {
+      const existing: UserData = {
+        id: "t2_user1",
+        name: "testuser",
+        comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
+        removed_comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4"],
+        score: 0.8,
+        numComments_for_score: 10,
+      };
+      const { context, commentAPI } = createMockContext({
+        settings: {
+          reportComments: false,
+          filterComments: true,
+          filterThreshold: 0.5,
+          removeComments: true,
+          removeThreshold: 0.6,
+        },
+        userHashes: { testuser: makeHashFromUserData(existing) },
+      });
+
+      await onCommentSubmit(makeCommentSubmitEvent(), context);
+
+      expect(commentAPI.remove).toHaveBeenCalledTimes(1);
+      expect(commentAPI.filter).not.toHaveBeenCalled();
+    });
+
+    it("skips filtering comment if already removed or marked as spam", async () => {
+      const existing: UserData = {
+        id: "t2_user1",
+        name: "testuser",
+        comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
+        removed_comment_ids: ["t1_1", "t1_2", "t1_3"],
+        score: 0.6,
+        numComments_for_score: 10,
+      };
+
+      const removedOnly = makeMockCommentAPI({ removed: true, spam: false });
+      const { context: ctxRemoved } = createMockContext({
+        settings: { reportComments: false, filterComments: true, filterThreshold: 0.5, removeComments: false },
+        userHashes: { testuser: makeHashFromUserData(existing) },
+        commentAPI: removedOnly,
+      });
+      await onCommentSubmit(makeCommentSubmitEvent(), ctxRemoved);
+      expect(removedOnly.filter).not.toHaveBeenCalled();
+
+      const spamOnly = makeMockCommentAPI({ removed: false, spam: true });
+      const { context: ctxSpam } = createMockContext({
+        settings: { reportComments: false, filterComments: true, filterThreshold: 0.5, removeComments: false },
+        userHashes: { testuser: makeHashFromUserData(existing) },
+        commentAPI: spamOnly,
+      });
+      await onCommentSubmit(makeCommentSubmitEvent(), ctxSpam);
+      expect(spamOnly.filter).not.toHaveBeenCalled();
+    });
+
+    it("retries comment filtering once on transient failure and succeeds on second attempt", async () => {
+      vi.useFakeTimers();
+      const existing: UserData = {
+        id: "t2_user1",
+        name: "testuser",
+        comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
+        removed_comment_ids: ["t1_1", "t1_2", "t1_3"],
+        score: 0.6,
+        numComments_for_score: 10,
+      };
+      const commentAPI = makeMockCommentAPI({
+        filter: vi
+          .fn()
+          .mockRejectedValueOnce(new Error("transient filter error"))
+          .mockResolvedValueOnce(undefined),
+      });
+      const { context } = createMockContext({
+        settings: { reportComments: false, filterComments: true, filterThreshold: 0.5, removeComments: false },
+        userHashes: { testuser: makeHashFromUserData(existing) },
+        commentAPI,
+      });
+
+      const promise = onCommentSubmit(makeCommentSubmitEvent(), context);
+      await vi.advanceTimersByTimeAsync(1000);
+      await promise;
+
+      expect(commentAPI.filter).toHaveBeenCalledTimes(2);
+      expect(console.error).toHaveBeenCalledWith(
+        "[comment] u/testuser: Error filtering t1_new (attempt 1/2)",
+        expect.any(Error)
+      );
+      expect(console.info).toHaveBeenCalledWith("[comment] u/testuser: Filtered t1_new (score=0.6)");
     });
 
     it("skips removing comment if already removed OR already marked as spam", async () => {
@@ -990,6 +1113,8 @@ describe("handlers", () => {
           numComments: 10,
           reportComments: true,
           reportThreshold: 0.4,
+          filterComments: true,
+          filterThreshold: 0.5,
           removeComments: true,
           removeThreshold: 0.8,
           ignoredMods: "AutoModerator",
@@ -1016,6 +1141,7 @@ describe("handlers", () => {
       expect(args.bodyMarkdown).toContain("0.1 < x ≤ 0.2 |* (1)");
       expect(args.bodyMarkdown).toContain("x = 1.0 |* (1)");
       expect(args.bodyMarkdown).toContain("* Comment Reporting: Enabled (0.4 threshold)");
+      expect(args.bodyMarkdown).toContain("* Comment Filtering: Enabled (0.5 threshold)");
       expect(args.bodyMarkdown).toContain("* Comment Removal: Enabled (0.8 threshold)");
       expect(args.bodyMarkdown).toContain("* Ignored Moderators: AutoModerator");
       expect(args.bodyMarkdown).toContain("https://developers.reddit.com/r/testsub/apps/user-scorer");
@@ -1055,6 +1181,7 @@ describe("handlers", () => {
         `0.4 < x ≤ 0.5 |${"*".repeat(HISTOGRAM_MAX_BAR_LENGTH / 2)} (${halfBucket.length})`
       );
       expect(body).toContain("* Comment Reporting: Disabled");
+      expect(body).toContain("* Comment Filtering: Disabled");
       expect(body).toContain("* Comment Removal: Disabled");
       expect(body).toContain("* Ignored Moderators: None");
     });

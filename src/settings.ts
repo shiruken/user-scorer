@@ -7,7 +7,7 @@ export const settings: SettingsFormField[] = [
     type: "number",
     name: "numComments",
     label: `Number of Comments [${MIN_NUM_COMMENTS}-${MAX_ITEMS}]`,
-    helpText: "The maximum number of recent comments by a user to consider when calculating their User Score",
+    helpText: "The maximum number of recent comments from a user to consider when calculating their User Score",
     defaultValue: 10,
     onValidate: validateNumComments,
   },
@@ -19,6 +19,7 @@ export const settings: SettingsFormField[] = [
         type: 'boolean',
         name: 'reportComments',
         label: 'Enable Reporting',
+        helpText: 'Report comments that meet the Report Threshold for moderator review',
         defaultValue: true,
       },
       {
@@ -26,8 +27,30 @@ export const settings: SettingsFormField[] = [
         name: "reportThreshold",
         label: "Report Threshold [0-1]",
         helpText: `Report comments from users with a User Score greater than or equal ` +
-                  `to this value (Should be less than the Remove Threshold)`,
+                  `to this value (should be less than the Filter and Remove Thresholds)`,
         defaultValue: 0.4,
+        onValidate: validateThreshold,
+      },
+    ],
+  },
+  {
+    type: 'group',
+    label: 'Comment Filtering',
+    fields: [
+      {
+        type: 'boolean',
+        name: 'filterComments',
+        label: 'Enable Filtering',
+        helpText: 'Filter comments that meet the Filter Threshold to the Mod Queue for review (ignored if Comment Removal also triggers)',
+        defaultValue: false,
+      },
+      {
+        type: "number",
+        name: "filterThreshold",
+        label: "Filter Threshold [0-1]",
+        helpText: `Filter comments from users with a User Score greater than or equal ` +
+                  `to this value (should be between the Report and Remove Thresholds)`,
+        defaultValue: 0.5,
         onValidate: validateThreshold,
       },
     ],
@@ -40,6 +63,7 @@ export const settings: SettingsFormField[] = [
         type: 'boolean',
         name: 'removeComments',
         label: 'Enable Removal',
+        helpText: 'Remove comments that meet the Remove Threshold',
         defaultValue: false,
       },
       {
@@ -47,7 +71,7 @@ export const settings: SettingsFormField[] = [
         name: "removeThreshold",
         label: "Remove Threshold [0-1]",
         helpText: `Remove comments from users with a User Score greater than or equal ` +
-                  `to this value (Should be greater than the Report Threshold)`,
+                  `to this value (should be greater than the Report and Filter Thresholds)`,
         defaultValue: 0.6,
         onValidate: validateThreshold,
       },
@@ -57,7 +81,7 @@ export const settings: SettingsFormField[] = [
     type: 'string',
     name: 'ignoredMods',
     label: 'Ignored Moderators',
-    helpText: 'Actions by these moderators are ignored and do not contribute to User Score (see README for implications). Enter as comma-separated list.',
+    helpText: 'Actions by these moderators are ignored and do not contribute to User Score (see README for implications). Enter as a comma-separated list',
     defaultValue: '',
   },
 ];
@@ -111,6 +135,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   numComments: 10,
   reportComments: true,
   reportThreshold: 0.4,
+  filterComments: false,
+  filterThreshold: 0.5,
   removeComments: false,
   removeThreshold: 0.6,
   ignoredMods: "",
@@ -143,6 +169,8 @@ export async function getAppSettings(settings: SettingsClient): Promise<AppSetti
     numComments: raw.numComments ?? DEFAULT_APP_SETTINGS.numComments,
     reportComments: raw.reportComments ?? DEFAULT_APP_SETTINGS.reportComments,
     reportThreshold: raw.reportThreshold ?? DEFAULT_APP_SETTINGS.reportThreshold,
+    filterComments: raw.filterComments ?? DEFAULT_APP_SETTINGS.filterComments,
+    filterThreshold: raw.filterThreshold ?? DEFAULT_APP_SETTINGS.filterThreshold,
     removeComments: raw.removeComments ?? DEFAULT_APP_SETTINGS.removeComments,
     removeThreshold: raw.removeThreshold ?? DEFAULT_APP_SETTINGS.removeThreshold,
     ignoredMods: raw.ignoredMods ?? DEFAULT_APP_SETTINGS.ignoredMods,
