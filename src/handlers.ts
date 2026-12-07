@@ -486,15 +486,30 @@ export async function generateReport(_event: MenuItemOnPressEvent, context: Cont
     chart += `    ${histogram.bins[1].label} | -- Not Shown -- ` +
              `(${histogram.bins[1].count.toLocaleString("en-US")})\n`;
     histogram.bins.slice(2).forEach(bin => {
-      let bar_length: number;
-      if (bin_max <= HISTOGRAM_MAX_BAR_LENGTH) { // 1:1 representation
-        bar_length = bin.count;
+      let bar: string;
+      if (bin.count === 0) {
+        bar = "";
+      } else if (bin_max <= HISTOGRAM_MAX_BAR_LENGTH) { // 1:1 representation
+        bar = "█".repeat(bin.count);
       } else { // Proportional representation
-        bar_length = Math.round(bin.count / bin_max * HISTOGRAM_MAX_BAR_LENGTH);
+        const bar_length = Math.round(bin.count / bin_max * HISTOGRAM_MAX_BAR_LENGTH);
+        bar = bar_length > 0 ? "█".repeat(bar_length) : "▏";
       }
-      chart += `    ${bin.label} |${"*".repeat(bar_length)} (${bin.count.toLocaleString("en-US")})\n`;
+      chart += `    ${bin.label} |${bar} (${bin.count.toLocaleString("en-US")})\n`;
     });
   }
+
+  const formatPct = (part: number, total: number): string =>
+    `${((part / total) * 100).toFixed(1)}%`;
+
+  const unscoredCount = histogram.bins[0].count;
+  const zeroCount = histogram.bins[1].count;
+  const nonzeroCount = histogram.count_scored - zeroCount;
+  const scoredBreakdown =
+    histogram.count_scored > 0
+      ? `  * Zero Score (0.0): ${zeroCount.toLocaleString("en-US")} (${formatPct(zeroCount, histogram.count_scored)} of scored)\n` +
+        `  * Nonzero Score (> 0.0): ${nonzeroCount.toLocaleString("en-US")} (${formatPct(nonzeroCount, histogram.count_scored)} of scored)\n`
+      : "";
 
   const emptyChartText =
     histogram.count_scored === 0
@@ -506,16 +521,17 @@ export async function generateReport(_event: MenuItemOnPressEvent, context: Cont
     `* Tracked Users: ${histogram.count.toLocaleString("en-US")}${
       histogram.is_complete ? "" : " (**Warning! Failed to process all users**)"
     }\n` +
-    `* Unscored Users: ${histogram.bins[0].count.toLocaleString("en-US")}\n` +
-    `* Scored Users: ${histogram.count_scored.toLocaleString("en-US")}\n\n` +
+    `* Unscored Users: ${unscoredCount.toLocaleString("en-US")} (${formatPct(unscoredCount, histogram.count)})\n` +
+    `* Scored Users: ${histogram.count_scored.toLocaleString("en-US")} (${formatPct(histogram.count_scored, histogram.count)})\n` +
+    `${scoredBreakdown}\n` +
     `**User Score Distribution** (Best viewed on desktop)\n\n` +
     `${
       chart === ""
-        ? emptyChartText
+        ? `${emptyChartText}\n`
         : `${chart}\n` +
-          `* Mean Score: ${formatScore(histogram.mean, 3)}\n` +
-          `* Median Score: ${formatScore(histogram.median, 3)}\n\n`
-    }\n` +
+          `* Mean Score (excluding 0.0): ${formatScore(histogram.mean, 3)}\n` +
+          `* Median Score (excluding 0.0): ${formatScore(histogram.median, 3)}\n\n`
+    }` +
     `**Settings** ([Edit](https://developers.reddit.com/r/${subreddit.name}/apps/user-scorer))\n\n` +
     `* Number of Comments: ${settings.numComments}\n` +
     `* Comment Reporting: ${

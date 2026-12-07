@@ -1141,11 +1141,15 @@ describe("handlers", () => {
       expect(args.subredditId).toBe("t5_sub1");
       expect(args.subject).toBe("User Scorer Report");
       expect(args.bodyMarkdown).toContain("* Tracked Users: 5\n");
-      expect(args.bodyMarkdown).toContain("* Unscored Users: 1\n");
-      expect(args.bodyMarkdown).toContain("* Scored Users: 4\n");
+      expect(args.bodyMarkdown).toContain("* Unscored Users: 1 (20.0%)\n");
+      expect(args.bodyMarkdown).toContain("* Scored Users: 4 (80.0%)\n");
+      expect(args.bodyMarkdown).toContain("  * Zero Score (0.0): 1 (25.0% of scored)\n");
+      expect(args.bodyMarkdown).toContain("  * Nonzero Score (> 0.0): 3 (75.0% of scored)\n");
       expect(args.bodyMarkdown).toContain("x = 0.0 | -- Not Shown -- (1)");
-      expect(args.bodyMarkdown).toContain("0.1 < x ≤ 0.2 |* (1)");
-      expect(args.bodyMarkdown).toContain("x = 1.0 |* (1)");
+      expect(args.bodyMarkdown).toContain("0.1 < x ≤ 0.2 |█ (1)");
+      expect(args.bodyMarkdown).toContain("x = 1.0 |█ (1)");
+      expect(args.bodyMarkdown).toContain("* Mean Score (excluding 0.0): 0.567\n");
+      expect(args.bodyMarkdown).toContain("* Median Score (excluding 0.0): 0.5\n\n**Settings**");
       expect(args.bodyMarkdown).toContain("* Comment Reporting: Enabled (0.4 threshold)");
       expect(args.bodyMarkdown).toContain("* Comment Filtering: Enabled (0.5 threshold)");
       expect(args.bodyMarkdown).toContain("* Comment Removal: Enabled (0.8 threshold)");
@@ -1158,16 +1162,17 @@ describe("handlers", () => {
       });
     });
 
-    it("scales histogram bars proportionally when max bin exceeds HISTOGRAM_MAX_BAR_LENGTH and flags incomplete data", async () => {
-      const manyOnes = Array.from({ length: HISTOGRAM_MAX_BAR_LENGTH * 2 }, (_, i) => ({
+    it("scales histogram bars proportionally with sliver for tiny nonzero bins and flags incomplete data", async () => {
+      const manyOnes = Array.from({ length: HISTOGRAM_MAX_BAR_LENGTH * 4 }, (_, i) => ({
         member: `one_${i}`,
         score: 1,
       }));
-      const halfBucket = Array.from({ length: HISTOGRAM_MAX_BAR_LENGTH }, (_, i) => ({
+      const halfBucket = Array.from({ length: HISTOGRAM_MAX_BAR_LENGTH * 2 }, (_, i) => ({
         member: `mid_${i}`,
         score: 0.5,
       }));
-      const all = [...halfBucket, ...manyOnes];
+      const tinyTail = [{ member: "tail_0", score: 0.95 }]; // 1/120 * 30 = 0.25 -> rounds to 0 -> "▏"
+      const all = [...halfBucket, ...tinyTail, ...manyOnes];
       const { context, reddit } = createMockContext({
         settings: {
           reportComments: false,
@@ -1182,10 +1187,12 @@ describe("handlers", () => {
 
       const body = reddit.modMail.createModInboxConversation.mock.calls[0][0].bodyMarkdown as string;
       expect(body).toContain("(**Warning! Failed to process all users**)");
-      expect(body).toContain(`x = 1.0 |${"*".repeat(HISTOGRAM_MAX_BAR_LENGTH)} (${manyOnes.length})`);
+      expect(body).toContain(`x = 1.0 |${"█".repeat(HISTOGRAM_MAX_BAR_LENGTH)} (${manyOnes.length})`);
       expect(body).toContain(
-        `0.4 < x ≤ 0.5 |${"*".repeat(HISTOGRAM_MAX_BAR_LENGTH / 2)} (${halfBucket.length})`
+        `0.4 < x ≤ 0.5 |${"█".repeat(HISTOGRAM_MAX_BAR_LENGTH / 2)} (${halfBucket.length})`
       );
+      expect(body).toContain("0.9 < x < 1.0 |▏ (1)");
+      expect(body).toContain("0.0 < x ≤ 0.1 | (0)");
       expect(body).toContain("* Comment Reporting: Disabled");
       expect(body).toContain("* Comment Filtering: Disabled");
       expect(body).toContain("* Comment Removal: Disabled");
@@ -1199,8 +1206,11 @@ describe("handlers", () => {
       await generateReport({} as MenuItemOnPressEvent, ctxUnscored);
       const bodyUnscored = redditUnscored.modMail.createModInboxConversation.mock.calls[0][0]
         .bodyMarkdown as string;
-      expect(bodyUnscored).toContain("    No scored users\n");
-      expect(bodyUnscored).not.toContain("* Mean Score:");
+      expect(bodyUnscored).toContain("* Unscored Users: 1 (100.0%)\n");
+      expect(bodyUnscored).toContain("* Scored Users: 0 (0.0%)\n");
+      expect(bodyUnscored).not.toContain("Zero Score (0.0)");
+      expect(bodyUnscored).toContain("    No scored users\n\n**Settings**");
+      expect(bodyUnscored).not.toContain("* Mean Score");
 
       const { context: ctxZero, reddit: redditZero } = createMockContext({
         sortedUsers: [
@@ -1211,8 +1221,10 @@ describe("handlers", () => {
       await generateReport({} as MenuItemOnPressEvent, ctxZero);
       const bodyZero = redditZero.modMail.createModInboxConversation.mock.calls[0][0]
         .bodyMarkdown as string;
-      expect(bodyZero).toContain("    All scored users have a 0.0 score\n");
-      expect(bodyZero).not.toContain("* Mean Score:");
+      expect(bodyZero).toContain("  * Zero Score (0.0): 1 (100.0% of scored)\n");
+      expect(bodyZero).toContain("  * Nonzero Score (> 0.0): 0 (0.0% of scored)\n");
+      expect(bodyZero).toContain("    All scored users have a 0.0 score\n\n**Settings**");
+      expect(bodyZero).not.toContain("* Mean Score");
     });
 
     it("shows error toast when sending report modmail fails", async () => {
