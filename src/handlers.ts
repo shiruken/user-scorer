@@ -44,7 +44,7 @@ function isRecentComment(createdAt: number | undefined): boolean {
   }
   const createdAtMs = createdAt < 1e12 ? createdAt * 1000 : createdAt;
   const ageMs = Date.now() - createdAtMs;
-  return ageMs >= 0 && ageMs <= RECENT_COMMENT_DELAY_WINDOW_MS;
+  return Math.abs(ageMs) <= RECENT_COMMENT_DELAY_WINDOW_MS;
 }
 
 /**
@@ -71,6 +71,41 @@ function getSkipActionReason(commentAPI: {
     return "deleted";
   }
   return undefined;
+}
+
+/**
+ * For a delayed ModAction, verify against Reddit's current comment state that a newer
+ * moderator action has not already superseded it. Fails open on API errors so valid
+ * mod actions are not dropped.
+ */
+async function isDelayedActionSuperseded(
+  action: string,
+  commentId: string,
+  username: string,
+  byMod: string,
+  context: TriggerContext
+): Promise<boolean> {
+  try {
+    const commentAPI = await context.reddit.getCommentById(commentId);
+    if ((action === "removecomment" || action === "spamcomment") && commentAPI.approved) {
+      logger.scheduler.debug(
+        `u/${username}: Skipped delayed ${action}${byMod} on ${commentId}, comment is now approved`
+      );
+      return true;
+    }
+    if (action === "approvecomment" && (commentAPI.removed || commentAPI.spam)) {
+      logger.scheduler.debug(
+        `u/${username}: Skipped delayed ${action}${byMod} on ${commentId}, comment is now removed`
+      );
+      return true;
+    }
+  } catch (e) {
+    logger.scheduler.warn(
+      `u/${username}: Unable to verify current status of ${commentId} during delayed ${action}; proceeding`,
+      e
+    );
+  }
+  return false;
 }
 
 /**
@@ -374,6 +409,7 @@ async function processModAction(
   moderatorName?: string,
   existingSettings?: AppSettings
 ) {
+  const isDelayed = !data;
   const byMod = moderatorName ? ` by u/${moderatorName}` : "";
 
   // `data` is only undefined when called by the `delayedModAction` Scheduler job.
@@ -407,6 +443,9 @@ async function processModAction(
 
   if (action === "removecomment" || action === "spamcomment") {
     if (!data.removed_comment_ids.includes(comment_id)) {
+      if (isDelayed && (await isDelayedActionSuperseded(action, comment_id, username, byMod, context))) {
+        return;
+      }
       data.removed_comment_ids.push(comment_id); // Track comment
       data.removed_comment_ids = trimArray(data.removed_comment_ids);
       data.score = calculateScore(data, settings.numComments);
@@ -423,6 +462,9 @@ async function processModAction(
 
   if (action === "approvecomment") {
     if (data.removed_comment_ids.includes(comment_id)) {
+      if (isDelayed && (await isDelayedActionSuperseded(action, comment_id, username, byMod, context))) {
+        return;
+      }
       const index = data.removed_comment_ids.indexOf(comment_id);
       data.removed_comment_ids.splice(index, 1); // Stop tracking comment
       data.score = calculateScore(data, settings.numComments);

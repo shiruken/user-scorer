@@ -863,7 +863,16 @@ describe("handlers", () => {
         context
       );
 
-      expect(scheduler.runJob).toHaveBeenCalledTimes(2);
+      // createdAt slightly ahead of local clock due to skew (500ms in the future)
+      await onModAction(
+        makeModActionEvent({
+          targetComment: { id: "t1_clock_skew", createdAt: Date.now() + 500 } as never,
+          moderator: { id: "t2_m", name: "human_mod" } as never,
+        }),
+        context
+      );
+
+      expect(scheduler.runJob).toHaveBeenCalledTimes(3);
     });
 
     it("logs debug skip without scheduling when untracked comment is old or missing createdAt and mod is human", async () => {
@@ -1092,6 +1101,117 @@ describe("handlers", () => {
 
       expect(JSON.parse(store.testuser.removed_comment_ids)).toEqual(["t1_5"]);
       expect(Number(store.testuser.score)).toBe(0.2);
+    });
+
+    it("skips delayed removal if the comment was subsequently approved", async () => {
+      const existing: UserData = {
+        id: "t2_user1",
+        name: "testuser",
+        comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
+        removed_comment_ids: [],
+        score: 0,
+        numComments_for_score: 10,
+      };
+      const { context, redis } = createMockContext({
+        userHashes: { testuser: makeHashFromUserData(existing) },
+        commentAPI: makeMockCommentAPI({ id: "t1_5", approved: true }),
+      });
+
+      await onDelayedModAction(
+        {
+          name: "delayedModAction",
+          data: { action: "removecomment", username: "testuser", comment_id: "t1_5", moderator: "AutoModerator" },
+        },
+        context
+      );
+
+      expect(redis.hSet).not.toHaveBeenCalled();
+      expect(console.debug).toHaveBeenCalledWith(
+        "[debug] [scheduler] u/testuser: Skipped delayed removecomment by u/AutoModerator on t1_5, comment is now approved"
+      );
+    });
+
+    it("skips delayed approval if the comment was subsequently removed or spammed, and applies it if live", async () => {
+      const existing: UserData = {
+        id: "t2_user1",
+        name: "testuser",
+        comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
+        removed_comment_ids: ["t1_5"],
+        score: 0.2,
+        numComments_for_score: 10,
+      };
+
+      // Superseded by removal
+      const { context: ctxRemoved, redis: redisRemoved } = createMockContext({
+        userHashes: { testuser: makeHashFromUserData(existing) },
+        commentAPI: makeMockCommentAPI({ id: "t1_5", removed: true }),
+      });
+      await onDelayedModAction(
+        {
+          name: "delayedModAction",
+          data: { action: "approvecomment", username: "testuser", comment_id: "t1_5", moderator: "mod1" },
+        },
+        ctxRemoved
+      );
+      expect(redisRemoved.hSet).not.toHaveBeenCalled();
+
+      // Superseded by spam
+      const { context: ctxSpam, redis: redisSpam } = createMockContext({
+        userHashes: { testuser: makeHashFromUserData(existing) },
+        commentAPI: makeMockCommentAPI({ id: "t1_5", spam: true }),
+      });
+      await onDelayedModAction(
+        {
+          name: "delayedModAction",
+          data: { action: "approvecomment", username: "testuser", comment_id: "t1_5", moderator: "mod1" },
+        },
+        ctxSpam
+      );
+      expect(redisSpam.hSet).not.toHaveBeenCalled();
+
+      // Still live -> apply delayed approval
+      const { context: ctxLive, store: storeLive } = createMockContext({
+        userHashes: { testuser: makeHashFromUserData(existing) },
+        commentAPI: makeMockCommentAPI({ id: "t1_5", approved: true }),
+      });
+      await onDelayedModAction(
+        {
+          name: "delayedModAction",
+          data: { action: "approvecomment", username: "testuser", comment_id: "t1_5", moderator: "mod1" },
+        },
+        ctxLive
+      );
+      expect(JSON.parse(storeLive.testuser.removed_comment_ids)).toEqual([]);
+      expect(Number(storeLive.testuser.score)).toBe(0);
+    });
+
+    it("proceeds with delayed mod action if verifying live comment state fails", async () => {
+      const existing: UserData = {
+        id: "t2_user1",
+        name: "testuser",
+        comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
+        removed_comment_ids: [],
+        score: 0,
+        numComments_for_score: 10,
+      };
+      const { context, reddit, store } = createMockContext({
+        userHashes: { testuser: makeHashFromUserData(existing) },
+      });
+      reddit.getCommentById.mockRejectedValue(new Error("reddit timeout"));
+
+      await onDelayedModAction(
+        {
+          name: "delayedModAction",
+          data: { action: "spamcomment", username: "testuser", comment_id: "t1_5", moderator: "AutoModerator" },
+        },
+        context
+      );
+
+      expect(console.warn).toHaveBeenCalledWith(
+        "[scheduler] u/testuser: Unable to verify current status of t1_5 during delayed spamcomment; proceeding",
+        expect.any(Error)
+      );
+      expect(JSON.parse(store.testuser.removed_comment_ids)).toEqual(["t1_5"]);
     });
   });
 
