@@ -597,6 +597,27 @@ describe("handlers", () => {
       );
     });
 
+    it("self-heals negative placeholder score when user already has sufficient history", async () => {
+      const corrupted: UserData = {
+        id: "t2_user1",
+        name: "testuser",
+        comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
+        removed_comment_ids: ["t1_1", "t1_2", "t1_3"],
+        score: SCORE_PLACEHOLDER,
+        numComments_for_score: 10,
+      };
+      const { context, reddit, commentAPI } = createMockContext({
+        settings: { numComments: 10, reportComments: true, reportThreshold: 0.4 },
+        userHashes: { testuser: makeHashFromUserData(corrupted) },
+      });
+
+      await onCommentSubmit(makeCommentSubmitEvent(), context);
+
+      expect(reddit.report).toHaveBeenCalledWith(commentAPI, {
+        reason: "Bad User Score (0.6: 3 of 5 recent comments removed)",
+      });
+    });
+
     it("retries comment filtering once on transient failure and succeeds on second attempt", async () => {
       vi.useFakeTimers();
       const existing: UserData = {
@@ -1375,6 +1396,32 @@ describe("handlers", () => {
       expect(ui.showToast).toHaveBeenCalledWith({
         appearance: "neutral",
         text: "u/testuser: User Score 0.2 (1 of 5 recent comments removed)",
+      });
+    });
+
+    it("self-heals negative placeholder score when user already has sufficient history", async () => {
+      const corrupted: UserData = {
+        id: "t2_user1",
+        name: "testuser",
+        comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
+        removed_comment_ids: ["t1_1", "t1_2"],
+        score: SCORE_PLACEHOLDER,
+        numComments_for_score: 10,
+      };
+      const { context, redis, ui } = createMockContext({
+        settings: { numComments: 10 },
+        userHashes: { testuser: makeHashFromUserData(corrupted) },
+      });
+
+      await showUserScore({ targetId: "t1_5" } as MenuItemOnPressEvent, context);
+
+      expect(redis.hSet).toHaveBeenCalledWith("testuser", {
+        score: "0.4",
+        numComments_for_score: "10",
+      });
+      expect(ui.showToast).toHaveBeenCalledWith({
+        appearance: "neutral",
+        text: "u/testuser: User Score 0.4 (2 of 5 recent comments removed)",
       });
     });
   });

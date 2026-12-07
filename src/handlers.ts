@@ -191,10 +191,10 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
 
   if (settings.reportComments || settings.filterComments || settings.removeComments) {
     if (data.comment_ids.length >= MIN_NUM_COMMENTS) {
-      // Recalculate score if app settings were changed since last scoring
-      if (settings.numComments !== data.numComments_for_score) {
+      // Recalculate score if app settings changed or stored score is uninitialized
+      if (settings.numComments !== data.numComments_for_score || data.score < 0) {
         data.score = calculateScore(data, settings.numComments);
-        logger.comment.debug(`u/${user.name}: Recalculated score on settings change (score=${formatLogScore(data.score)})`);
+        logger.comment.debug(`u/${user.name}: Recalculated score (score=${formatLogScore(data.score)})`);
       }
 
       actionScore = data.score;
@@ -559,13 +559,13 @@ export async function showUserScore(event: MenuItemOnPressEvent, context: Contex
       return;
     }
 
-    // Recalculate score if app settings were changed since last scoring
+    // Recalculate score if app settings changed or stored score is uninitialized
     const settings = await getAppSettings(context.settings);
-    if (settings.numComments !== data.numComments_for_score) {
+    if (settings.numComments !== data.numComments_for_score || data.score < 0) {
       data.score = calculateScore(data, settings.numComments);
       data.numComments_for_score = settings.numComments;
       await storeScore(data, context.redis);
-      logger.app.debug(`u/${username}: Recalculated score on settings change (score=${formatLogScore(data.score)})`);
+      logger.app.debug(`u/${username}: Recalculated score (score=${formatLogScore(data.score)})`);
     }
 
     const score_fmt = formatScore(data.score, 2);
