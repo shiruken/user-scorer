@@ -93,7 +93,7 @@ function validateThreshold(event: SettingsFormFieldValidatorEvent<number>): void
   // Settings fields of type `number` currently force a value of 0 when no value
   // is submitted. This makes it impossible to check for empty fields and means
   // that the threshold will be set to 0 even if the user did not mean to do so.
-  if (event.value === undefined) {
+  if (event.value === undefined || Number.isNaN(event.value)) {
     return "Required. Use toggle above to disable.";
   }
   if (event.value < 0) {
@@ -105,11 +105,46 @@ function validateThreshold(event: SettingsFormFieldValidatorEvent<number>): void
 }
 
 /**
- * Read current app installation settings 
+ * Default values for app installation settings
+ */
+export const DEFAULT_APP_SETTINGS: AppSettings = {
+  numComments: 10,
+  reportComments: true,
+  reportThreshold: 0.4,
+  removeComments: false,
+  removeThreshold: 0.6,
+  ignoredMods: "",
+};
+
+/**
+ * Parse comma-separated ignored moderator usernames into a normalized lowercase Set
+ * @param ignoredMods Raw comma-separated ignored moderators setting string
+ * @returns Set of lowercased usernames without `u/` prefixes or whitespace
+ */
+export function parseIgnoredMods(ignoredMods: string | undefined): Set<string> {
+  if (!ignoredMods) {
+    return new Set();
+  }
+  const mods = ignoredMods
+    .split(",")
+    .map((mod) => mod.replace(/(\/?u\/)|\s/g, "").toLowerCase())
+    .filter((mod) => mod.length > 0);
+  return new Set(mods);
+}
+
+/**
+ * Read current app installation settings with safe defaults
  * @param settings A SettingsClient object
  * @returns A Promise that resolves to a {@link AppSettings} object
  */
 export async function getAppSettings(settings: SettingsClient): Promise<AppSettings> {
-  const app_settings = await settings.getAll() as AppSettings;
-  return app_settings;
+  const raw = (await settings.getAll()) as Partial<AppSettings>;
+  return {
+    numComments: raw.numComments ?? DEFAULT_APP_SETTINGS.numComments,
+    reportComments: raw.reportComments ?? DEFAULT_APP_SETTINGS.reportComments,
+    reportThreshold: raw.reportThreshold ?? DEFAULT_APP_SETTINGS.reportThreshold,
+    removeComments: raw.removeComments ?? DEFAULT_APP_SETTINGS.removeComments,
+    removeThreshold: raw.removeThreshold ?? DEFAULT_APP_SETTINGS.removeThreshold,
+    ignoredMods: raw.ignoredMods ?? DEFAULT_APP_SETTINGS.ignoredMods,
+  };
 }

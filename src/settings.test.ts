@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { MAX_ITEMS, MIN_NUM_COMMENTS } from "./constants.js";
-import { getAppSettings, settings } from "./settings.js";
+import { DEFAULT_APP_SETTINGS, getAppSettings, parseIgnoredMods, settings } from "./settings.js";
 import type { Devvit, SettingsClient, SettingsFormField } from "@devvit/public-api";
 import type { AppSettings } from "./types.js";
 
@@ -108,8 +108,11 @@ describe("settings", () => {
         const field = findNamedField(fieldName);
         const validator = field && "onValidate" in field ? field.onValidate : undefined;
 
-        it("rejects undefined values", () => {
+        it("rejects undefined and NaN values", () => {
           expect(validator?.({ value: undefined } as never, dummyContext)).toBe(
+            "Required. Use toggle above to disable."
+          );
+          expect(validator?.({ value: Number.NaN } as never, dummyContext)).toBe(
             "Required. Use toggle above to disable."
           );
         });
@@ -142,6 +145,20 @@ describe("settings", () => {
     }
   });
 
+  describe("parseIgnoredMods", () => {
+    it("returns an empty set for undefined, empty, or whitespace-only input", () => {
+      expect(parseIgnoredMods(undefined)).toEqual(new Set());
+      expect(parseIgnoredMods("")).toEqual(new Set());
+      expect(parseIgnoredMods(" ,  , ")).toEqual(new Set());
+    });
+
+    it("strips u/ and /u/ prefixes, trims whitespace, lowercases, and filters empties", () => {
+      expect(parseIgnoredMods(" u/AutoModerator , /u/BotMod, ModThree , ")).toEqual(
+        new Set(["automoderator", "botmod", "modthree"])
+      );
+    });
+  });
+
   describe("getAppSettings", () => {
     it("reads and returns all app settings from SettingsClient", async () => {
       const expected: AppSettings = {
@@ -159,6 +176,15 @@ describe("settings", () => {
 
       expect(getAll).toHaveBeenCalledTimes(1);
       expect(result).toEqual(expected);
+    });
+
+    it("falls back to DEFAULT_APP_SETTINGS for missing keys", async () => {
+      const getAll = vi.fn().mockResolvedValue({});
+      const settingsClient = { getAll } as unknown as SettingsClient;
+
+      const result = await getAppSettings(settingsClient);
+
+      expect(result).toEqual(DEFAULT_APP_SETTINGS);
     });
   });
 });
