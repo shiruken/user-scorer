@@ -48,6 +48,32 @@ function isRecentComment(createdAt: number | undefined): boolean {
 }
 
 /**
+ * Returns a skip reason if a fetched comment has already been moderated or deleted,
+ * or `undefined` if it is still eligible for moderation actions
+ */
+function getSkipActionReason(commentAPI: {
+  removed: boolean;
+  spam: boolean;
+  approved: boolean;
+  authorName: string;
+  body: string;
+}): string | undefined {
+  if (commentAPI.spam) {
+    return "spam";
+  }
+  if (commentAPI.removed) {
+    return "removed";
+  }
+  if (commentAPI.approved) {
+    return "approved";
+  }
+  if (commentAPI.authorName.toLowerCase() === "[deleted]" && commentAPI.body === "[deleted]") {
+    return "deleted";
+  }
+  return undefined;
+}
+
+/**
  * Format a score for log output (keeping negative placeholder values as-is, rounding nonnegative scores to 3 decimals)
  */
 function formatLogScore(score: number): string {
@@ -120,7 +146,14 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
   const settings = await getAppSettings(context.settings);
   const flag_ignored = parseIgnoredMods(settings.ignoredMods).size > 0 ? "*" : "";
 
-  // Action comment, if enabled and eligible
+  // Determine whether this comment should be actioned based on the user's history
+  // before tracking the new comment
+  let shouldReport = false;
+  let shouldFilter = false;
+  let shouldRemove = false;
+  let actionScore = data.score;
+  let actionReason = "";
+
   if (settings.reportComments || settings.filterComments || settings.removeComments) {
     if (data.comment_ids.length >= MIN_NUM_COMMENTS) {
       // Recalculate score if app settings were changed since last scoring
@@ -129,63 +162,18 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
         logger.comment.debug(`u/${user.name}: Recalculated score on settings change (score=${formatLogScore(data.score)})`);
       }
 
-      const shouldReport = settings.reportComments && data.score >= settings.reportThreshold;
-      const shouldFilter = settings.filterComments && data.score >= settings.filterThreshold;
-      const shouldRemove = settings.removeComments && data.score >= settings.removeThreshold;
+      actionScore = data.score;
+      shouldReport = settings.reportComments && actionScore >= settings.reportThreshold;
+      shouldFilter = settings.filterComments && actionScore >= settings.filterThreshold;
+      shouldRemove = settings.removeComments && actionScore >= settings.removeThreshold;
 
       if (shouldReport || shouldFilter || shouldRemove) {
-        const commentAPI = await context.reddit.getCommentById(comment.id);
-        const score_fmt = formatScore(data.score, 2);
+        const score_fmt = formatScore(actionScore, 2);
         const num_recent_comments = Math.min(data.comment_ids.length, settings.numComments);
-        const num_recent_removed = Math.round(num_recent_comments * data.score);
-        const actionReason =
+        const num_recent_removed = Math.round(num_recent_comments * actionScore);
+        actionReason =
           `Bad User Score (${score_fmt}: ${num_recent_removed}${flag_ignored} ` +
           `of ${num_recent_comments} recent comments removed)`;
-
-        // Report
-        if (shouldReport) {
-          await context.reddit
-            .report(commentAPI, { reason: actionReason })
-            .then(() => logger.comment.info(`u/${user.name}: Reported ${commentAPI.id} (score=${formatLogScore(data.score)})`))
-            .catch((e) => logger.comment.error(`u/${user.name}: Error reporting ${commentAPI.id}`, e));
-        }
-
-        // Remove (takes precedence over filter when both trigger)
-        if (shouldRemove) {
-          if (!commentAPI.removed && !commentAPI.spam) {
-            const removed = await retryCommentAction(
-              { past: "Removed", gerund: "removing" },
-              commentAPI.id,
-              user.name,
-              data.score,
-              () => commentAPI.remove()
-            );
-            if (removed) {
-              await commentAPI
-                .addRemovalNote({
-                  reasonId: "",
-                  modNote: actionReason,
-                })
-                .catch((e) =>
-                  logger.comment.error(`u/${user.name}: Error adding removal note to ${commentAPI.id}`, e)
-                );
-            }
-          } else {
-            logger.comment.debug(`u/${user.name}: ${commentAPI.id} is already removed, skipping`);
-          }
-        } else if (shouldFilter) {
-          if (!commentAPI.removed && !commentAPI.spam) {
-            await retryCommentAction(
-              { past: "Filtered", gerund: "filtering" },
-              commentAPI.id,
-              user.name,
-              data.score,
-              () => commentAPI.filter({ reason: actionReason })
-            );
-          } else {
-            logger.comment.debug(`u/${user.name}: ${commentAPI.id} is already removed, skipping filter`);
-          }
-        }
       }
     } else {
       logger.comment.debug(
@@ -197,7 +185,10 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
     logger.comment.warn('No actions are enabled in app Installation Settings');
   }
 
-  data.comment_ids.push(comment.id); // Track comment
+  // Persist comment tracking before executing Reddit API moderation actions.
+  // This minimizes the race window with concurrent ModAction triggers (including
+  // our own filter/remove actions) and ensures tracking is never lost if an API call fails.
+  data.comment_ids.push(comment.id);
   data.comment_ids = trimArray(data.comment_ids);
   data.score = calculateScore(data, settings.numComments);
   data.numComments_for_score = settings.numComments;
@@ -210,6 +201,67 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
     `u/${user.name}: Added ${comment.id} (comments=${data.comment_ids.length}, ` +
     `removed=${data.removed_comment_ids.length}${flag_ignored}, score=${formatLogScore(data.score)})`
   );
+
+  // Execute moderation actions if eligible and comment is not already moderated or deleted
+  if (shouldReport || shouldFilter || shouldRemove) {
+    if (comment.spam || comment.deleted) {
+      logger.comment.debug(
+        `u/${user.name}: ${comment.id} is already ${comment.spam ? "spam" : "deleted"}, skipping actions`
+      );
+      return;
+    }
+
+    let commentAPI;
+    try {
+      commentAPI = await context.reddit.getCommentById(comment.id);
+    } catch (e) {
+      logger.comment.error(`u/${user.name}: Error fetching ${comment.id}`, e);
+      return;
+    }
+
+    const skipReason = getSkipActionReason(commentAPI);
+    if (skipReason) {
+      logger.comment.debug(`u/${user.name}: ${commentAPI.id} is already ${skipReason}, skipping actions`);
+      return;
+    }
+
+    // Report
+    if (shouldReport) {
+      await context.reddit
+        .report(commentAPI, { reason: actionReason })
+        .then(() => logger.comment.info(`u/${user.name}: Reported ${commentAPI.id} (score=${formatLogScore(actionScore)})`))
+        .catch((e) => logger.comment.error(`u/${user.name}: Error reporting ${commentAPI.id}`, e));
+    }
+
+    // Remove (takes precedence over filter when both trigger)
+    if (shouldRemove) {
+      const removed = await retryCommentAction(
+        { past: "Removed", gerund: "removing" },
+        commentAPI.id,
+        user.name,
+        actionScore,
+        () => commentAPI.remove()
+      );
+      if (removed) {
+        await commentAPI
+          .addRemovalNote({
+            reasonId: "",
+            modNote: actionReason,
+          })
+          .catch((e) =>
+            logger.comment.error(`u/${user.name}: Error adding removal note to ${commentAPI.id}`, e)
+          );
+      }
+    } else if (shouldFilter) {
+      await retryCommentAction(
+        { past: "Filtered", gerund: "filtering" },
+        commentAPI.id,
+        user.name,
+        actionScore,
+        () => commentAPI.filter({ reason: actionReason })
+      );
+    }
+  }
 }
 
 /**

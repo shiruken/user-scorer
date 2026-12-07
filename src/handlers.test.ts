@@ -50,9 +50,11 @@ function makeMockCommentAPI(overrides: Record<string, unknown> = {}) {
   return {
     id: "t1_new",
     authorName: "testuser",
+    body: "comment body",
     subredditName: "testsub",
     removed: false,
     spam: false,
+    approved: false,
     remove: vi.fn().mockResolvedValue(undefined),
     addRemovalNote: vi.fn().mockResolvedValue(undefined),
     filter: vi.fn().mockResolvedValue(undefined),
@@ -455,7 +457,52 @@ describe("handlers", () => {
       expect(commentAPI.filter).not.toHaveBeenCalled();
     });
 
-    it("skips filtering comment if already removed or marked as spam", async () => {
+    it("skips reporting, filtering, and removing when comment is already removed, spam, approved, or deleted", async () => {
+      const existing: UserData = {
+        id: "t2_user1",
+        name: "testuser",
+        comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
+        removed_comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4"],
+        score: 0.8,
+        numComments_for_score: 10,
+      };
+      const allEnabled = {
+        reportComments: true,
+        reportThreshold: 0.4,
+        filterComments: true,
+        filterThreshold: 0.5,
+        removeComments: true,
+        removeThreshold: 0.6,
+      };
+
+      const cases: Array<{ label: string; overrides: Record<string, unknown> }> = [
+        { label: "removed", overrides: { removed: true } },
+        { label: "spam", overrides: { spam: true } },
+        { label: "approved", overrides: { approved: true } },
+        { label: "deleted", overrides: { authorName: "[deleted]", body: "[deleted]" } },
+      ];
+
+      for (const { label, overrides } of cases) {
+        const commentAPI = makeMockCommentAPI(overrides);
+        const { context, reddit, store } = createMockContext({
+          settings: allEnabled,
+          userHashes: { testuser: makeHashFromUserData(existing) },
+          commentAPI,
+        });
+
+        await onCommentSubmit(makeCommentSubmitEvent(), context);
+
+        expect(reddit.report).not.toHaveBeenCalled();
+        expect(commentAPI.remove).not.toHaveBeenCalled();
+        expect(commentAPI.filter).not.toHaveBeenCalled();
+        expect(JSON.parse(store.testuser.comment_ids)).toContain("t1_new");
+        expect(console.debug).toHaveBeenCalledWith(
+          `[debug] [comment] u/testuser: t1_new is already ${label}, skipping actions`
+        );
+      }
+    });
+
+    it("still actions comments when only authorName or only body is [deleted]", async () => {
       const existing: UserData = {
         id: "t2_user1",
         name: "testuser",
@@ -465,23 +512,89 @@ describe("handlers", () => {
         numComments_for_score: 10,
       };
 
-      const removedOnly = makeMockCommentAPI({ removed: true, spam: false });
-      const { context: ctxRemoved } = createMockContext({
-        settings: { reportComments: false, filterComments: true, filterThreshold: 0.5, removeComments: false },
+      // Deleted account with intact comment body
+      const deletedAuthor = makeMockCommentAPI({ authorName: "[deleted]", body: "spam link" });
+      const { context: ctx1, reddit: reddit1 } = createMockContext({
+        settings: { reportComments: true, reportThreshold: 0.4 },
         userHashes: { testuser: makeHashFromUserData(existing) },
-        commentAPI: removedOnly,
+        commentAPI: deletedAuthor,
       });
-      await onCommentSubmit(makeCommentSubmitEvent(), ctxRemoved);
-      expect(removedOnly.filter).not.toHaveBeenCalled();
+      await onCommentSubmit(makeCommentSubmitEvent(), ctx1);
+      expect(reddit1.report).toHaveBeenCalledTimes(1);
 
-      const spamOnly = makeMockCommentAPI({ removed: false, spam: true });
-      const { context: ctxSpam } = createMockContext({
-        settings: { reportComments: false, filterComments: true, filterThreshold: 0.5, removeComments: false },
+      // Active user literally commenting "[deleted]"
+      const deletedBody = makeMockCommentAPI({ authorName: "testuser", body: "[deleted]" });
+      const { context: ctx2, reddit: reddit2 } = createMockContext({
+        settings: { reportComments: true, reportThreshold: 0.4 },
         userHashes: { testuser: makeHashFromUserData(existing) },
-        commentAPI: spamOnly,
+        commentAPI: deletedBody,
       });
-      await onCommentSubmit(makeCommentSubmitEvent(), ctxSpam);
-      expect(spamOnly.filter).not.toHaveBeenCalled();
+      await onCommentSubmit(makeCommentSubmitEvent(), ctx2);
+      expect(reddit2.report).toHaveBeenCalledTimes(1);
+    });
+
+    it("skips getCommentById and all actions when CommentSubmit event marks comment as spam or deleted", async () => {
+      const existing: UserData = {
+        id: "t2_user1",
+        name: "testuser",
+        comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
+        removed_comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4"],
+        score: 0.8,
+        numComments_for_score: 10,
+      };
+
+      for (const flag of ["spam", "deleted"] as const) {
+        const { context, reddit, store } = createMockContext({
+          settings: { reportComments: true, reportThreshold: 0.4, removeComments: true, removeThreshold: 0.6 },
+          userHashes: { testuser: makeHashFromUserData(existing) },
+        });
+
+        await onCommentSubmit(
+          makeCommentSubmitEvent({ comment: { id: "t1_new", [flag]: true } as never }),
+          context
+        );
+
+        expect(reddit.getCommentById).not.toHaveBeenCalled();
+        expect(reddit.report).not.toHaveBeenCalled();
+        expect(JSON.parse(store.testuser.comment_ids)).toContain("t1_new");
+        expect(console.debug).toHaveBeenCalledWith(
+          `[debug] [comment] u/testuser: t1_new is already ${flag}, skipping actions`
+        );
+      }
+    });
+
+    it("persists comment tracking before calling Reddit API and survives getCommentById errors", async () => {
+      const existing: UserData = {
+        id: "t2_user1",
+        name: "testuser",
+        comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
+        removed_comment_ids: ["t1_1", "t1_2", "t1_3"],
+        score: 0.6,
+        numComments_for_score: 10,
+      };
+      const callOrder: string[] = [];
+      const { context, redis, reddit, store } = createMockContext({
+        settings: { reportComments: true, reportThreshold: 0.4 },
+        userHashes: { testuser: makeHashFromUserData(existing) },
+      });
+      const origHSet = redis.hSet.getMockImplementation()!;
+      redis.hSet.mockImplementation(async (key: string, fields: Record<string, string>) => {
+        callOrder.push("hSet");
+        return origHSet(key, fields);
+      });
+      reddit.getCommentById.mockImplementation(async () => {
+        callOrder.push("getCommentById");
+        throw new Error("not found");
+      });
+
+      await expect(onCommentSubmit(makeCommentSubmitEvent(), context)).resolves.toBeUndefined();
+
+      expect(callOrder).toEqual(["hSet", "getCommentById"]);
+      expect(JSON.parse(store.testuser.comment_ids)).toContain("t1_new");
+      expect(console.error).toHaveBeenCalledWith(
+        "[comment] u/testuser: Error fetching t1_new",
+        expect.any(Error)
+      );
     });
 
     it("retries comment filtering once on transient failure and succeeds on second attempt", async () => {
@@ -516,35 +629,6 @@ describe("handlers", () => {
         expect.any(Error)
       );
       expect(console.info).toHaveBeenCalledWith("[comment] u/testuser: Filtered t1_new (score=0.6)");
-    });
-
-    it("skips removing comment if already removed OR already marked as spam", async () => {
-      const existing: UserData = {
-        id: "t2_user1",
-        name: "testuser",
-        comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
-        removed_comment_ids: ["t1_1", "t1_2", "t1_3"],
-        score: 0.6,
-        numComments_for_score: 10,
-      };
-
-      const removedOnly = makeMockCommentAPI({ removed: true, spam: false });
-      const { context: ctxRemoved } = createMockContext({
-        settings: { reportComments: false, removeComments: true, removeThreshold: 0.6 },
-        userHashes: { testuser: makeHashFromUserData(existing) },
-        commentAPI: removedOnly,
-      });
-      await onCommentSubmit(makeCommentSubmitEvent(), ctxRemoved);
-      expect(removedOnly.remove).not.toHaveBeenCalled();
-
-      const spamOnly = makeMockCommentAPI({ removed: false, spam: true });
-      const { context: ctxSpam } = createMockContext({
-        settings: { reportComments: false, removeComments: true, removeThreshold: 0.6 },
-        userHashes: { testuser: makeHashFromUserData(existing) },
-        commentAPI: spamOnly,
-      });
-      await onCommentSubmit(makeCommentSubmitEvent(), ctxSpam);
-      expect(spamOnly.remove).not.toHaveBeenCalled();
     });
 
     it("retries comment removal once on transient failure and succeeds on second attempt", async () => {
