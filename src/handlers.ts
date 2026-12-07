@@ -74,11 +74,11 @@ function getSkipActionReason(commentAPI: {
 }
 
 /**
- * For a delayed ModAction, verify against Reddit's current comment state that a newer
- * moderator action has not already superseded it. Fails open on API errors so valid
- * mod actions are not dropped.
+ * For a delayed removal ModAction, verify against Reddit's current comment state that
+ * a moderator has not already approved the comment. Fails open on API errors so valid
+ * removals are not dropped.
  */
-async function isDelayedActionSuperseded(
+async function isDelayedRemovalSuperseded(
   action: string,
   commentId: string,
   username: string,
@@ -87,15 +87,9 @@ async function isDelayedActionSuperseded(
 ): Promise<boolean> {
   try {
     const commentAPI = await context.reddit.getCommentById(commentId);
-    if ((action === "removecomment" || action === "spamcomment") && commentAPI.approved) {
+    if (commentAPI.approved) {
       logger.scheduler.debug(
         `u/${username}: Skipped delayed ${action}${byMod} on ${commentId}, comment is now approved`
-      );
-      return true;
-    }
-    if (action === "approvecomment" && (commentAPI.removed || commentAPI.spam)) {
-      logger.scheduler.debug(
-        `u/${username}: Skipped delayed ${action}${byMod} on ${commentId}, comment is now removed`
       );
       return true;
     }
@@ -357,9 +351,11 @@ export async function onModAction(event: ModAction, context: TriggerContext) {
   // tracking to complete. This helps address the race condition that
   // exists between the CommentSubmit and ModAction triggers.
   if (!data || !data.comment_ids.includes(comment.id)) {
+    const isRemovalAction = action === "removecomment" || action === "spamcomment";
     const shouldDelay =
-      AUTO_DELAY_MODERATORS.has(moderator.name.toLowerCase()) ||
-      isRecentComment(comment.createdAt);
+      isRemovalAction &&
+      (isRecentComment(comment.createdAt) ||
+        (!comment.createdAt && AUTO_DELAY_MODERATORS.has(moderator.name.toLowerCase())));
 
     if (shouldDelay) {
       const now = new Date();
@@ -443,7 +439,7 @@ async function processModAction(
 
   if (action === "removecomment" || action === "spamcomment") {
     if (!data.removed_comment_ids.includes(comment_id)) {
-      if (isDelayed && (await isDelayedActionSuperseded(action, comment_id, username, byMod, context))) {
+      if (isDelayed && (await isDelayedRemovalSuperseded(action, comment_id, username, byMod, context))) {
         return;
       }
       data.removed_comment_ids.push(comment_id); // Track comment
@@ -462,9 +458,6 @@ async function processModAction(
 
   if (action === "approvecomment") {
     if (data.removed_comment_ids.includes(comment_id)) {
-      if (isDelayed && (await isDelayedActionSuperseded(action, comment_id, username, byMod, context))) {
-        return;
-      }
       const index = data.removed_comment_ids.indexOf(comment_id);
       data.removed_comment_ids.splice(index, 1); // Stop tracking comment
       data.score = calculateScore(data, settings.numComments);

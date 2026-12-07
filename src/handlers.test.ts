@@ -836,7 +836,7 @@ describe("handlers", () => {
       expect(redis.hGetAll).not.toHaveBeenCalled();
     });
 
-    it("schedules delayedModAction when user/comment is untracked and mod is AutoModerator or reddit", async () => {
+    it("schedules delayedModAction when removal targets untracked comment with missing createdAt by AutoModerator or reddit", async () => {
       const { context, scheduler } = createMockContext();
 
       for (const modName of ["AutoModerator", "reddit"]) {
@@ -861,6 +861,34 @@ describe("handlers", () => {
         expect(lastCall.runAt.getTime()).toBeGreaterThanOrEqual(before + DELAY_MODACTION_BY * 1000);
         expect(lastCall.runAt.getTime()).toBeLessThanOrEqual(after + DELAY_MODACTION_BY * 1000);
       }
+    });
+
+    it("does not delay approvecomment or old AutoModerator/reddit removals on untracked comments", async () => {
+      const { context, scheduler } = createMockContext();
+
+      // Recent approvecomment by AutoModerator should not be delayed
+      await onModAction(
+        makeModActionEvent({
+          action: "approvecomment",
+          targetComment: { id: "t1_approve", createdAt: Date.now() - 2000 } as never,
+          moderator: { id: "t2_m", name: "AutoModerator" } as never,
+        }),
+        context
+      );
+
+      // Old comment removed by AutoModerator or reddit should not be delayed
+      for (const modName of ["AutoModerator", "reddit"]) {
+        await onModAction(
+          makeModActionEvent({
+            action: "removecomment",
+            targetComment: { id: "t1_old", createdAt: Date.now() - 120_000 } as never,
+            moderator: { id: "t2_m", name: modName } as never,
+          }),
+          context
+        );
+      }
+
+      expect(scheduler.runJob).not.toHaveBeenCalled();
     });
 
     it("schedules delayedModAction for any moderator when untracked comment was created recently (seconds or ms)", async () => {
@@ -1150,60 +1178,6 @@ describe("handlers", () => {
       expect(console.debug).toHaveBeenCalledWith(
         "[debug] [scheduler] u/testuser: Skipped delayed removecomment by u/AutoModerator on t1_5, comment is now approved"
       );
-    });
-
-    it("skips delayed approval if the comment was subsequently removed or spammed, and applies it if live", async () => {
-      const existing: UserData = {
-        id: "t2_user1",
-        name: "testuser",
-        comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
-        removed_comment_ids: ["t1_5"],
-        score: 0.2,
-        numComments_for_score: 10,
-      };
-
-      // Superseded by removal
-      const { context: ctxRemoved, redis: redisRemoved } = createMockContext({
-        userHashes: { testuser: makeHashFromUserData(existing) },
-        commentAPI: makeMockCommentAPI({ id: "t1_5", removed: true }),
-      });
-      await onDelayedModAction(
-        {
-          name: "delayedModAction",
-          data: { action: "approvecomment", username: "testuser", comment_id: "t1_5", moderator: "mod1" },
-        },
-        ctxRemoved
-      );
-      expect(redisRemoved.hSet).not.toHaveBeenCalled();
-
-      // Superseded by spam
-      const { context: ctxSpam, redis: redisSpam } = createMockContext({
-        userHashes: { testuser: makeHashFromUserData(existing) },
-        commentAPI: makeMockCommentAPI({ id: "t1_5", spam: true }),
-      });
-      await onDelayedModAction(
-        {
-          name: "delayedModAction",
-          data: { action: "approvecomment", username: "testuser", comment_id: "t1_5", moderator: "mod1" },
-        },
-        ctxSpam
-      );
-      expect(redisSpam.hSet).not.toHaveBeenCalled();
-
-      // Still live -> apply delayed approval
-      const { context: ctxLive, store: storeLive } = createMockContext({
-        userHashes: { testuser: makeHashFromUserData(existing) },
-        commentAPI: makeMockCommentAPI({ id: "t1_5", approved: true }),
-      });
-      await onDelayedModAction(
-        {
-          name: "delayedModAction",
-          data: { action: "approvecomment", username: "testuser", comment_id: "t1_5", moderator: "mod1" },
-        },
-        ctxLive
-      );
-      expect(JSON.parse(storeLive.testuser.removed_comment_ids)).toEqual([]);
-      expect(Number(storeLive.testuser.score)).toBe(0);
     });
 
     it("proceeds with delayed mod action if verifying live comment state fails", async () => {
