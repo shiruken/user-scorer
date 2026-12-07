@@ -1,11 +1,75 @@
-import { Context, JobContext, JSONObject, MenuItemOnPressEvent, ScheduledJobEvent, TriggerContext } from "@devvit/public-api";
-import { CommentSubmit, ModAction } from '@devvit/protos';
+import { Comment, Context, JobContext, JSONObject, MenuItemOnPressEvent, ScheduledJobEvent, TriggerContext } from "@devvit/public-api";
+import { CommentSubmit, ModAction } from "@devvit/protos";
 import { DELAY_MODACTION_BY, HISTOGRAM_MAX_BAR_LENGTH, MIN_NUM_COMMENTS } from "./constants.js";
-import { calculateScore } from "./scorer.js";
-import { getAppSettings } from "./settings.js";
+import { calculateScore, formatScore } from "./scorer.js";
+import { getAppSettings, parseIgnoredMods } from "./settings.js";
 import { getHistogram, getUserData, initUserData, storeComments, storeRemovedComments, storeScore, trimArray } from "./storage.js";
 import { logger } from "./logger.js";
 import { UserData } from "./types.js";
+
+const REMOVE_ATTEMPTS = 2;
+const REMOVE_RETRY_DELAY_MS = 1000;
+const RECENT_COMMENT_DELAY_WINDOW_MS = 60_000;
+const AUTO_DELAY_MODERATORS = new Set(["automoderator", "reddit"]);
+const TRACKED_MOD_ACTIONS = new Set(["removecomment", "spamcomment", "approvecomment"]);
+
+/**
+ * Returns true if the given username is a system account that should not be tracked or scored
+ */
+function isIgnoredSystemUser(
+  username: string,
+  subredditName?: string,
+  appSlug?: string
+): boolean {
+  const lower = username.toLowerCase();
+  if (lower === "automoderator" || lower === "[deleted]") {
+    return true;
+  }
+  if (subredditName && lower === `${subredditName.toLowerCase()}-modteam`) {
+    return true;
+  }
+  if (appSlug && lower === appSlug.toLowerCase()) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true if a proto `createdAt` timestamp (seconds or milliseconds) is within the recent delay window
+ */
+function isRecentComment(createdAt: number | undefined): boolean {
+  if (!createdAt || createdAt <= 0) {
+    return false;
+  }
+  const createdAtMs = createdAt < 1e12 ? createdAt * 1000 : createdAt;
+  const ageMs = Date.now() - createdAtMs;
+  return ageMs >= 0 && ageMs <= RECENT_COMMENT_DELAY_WINDOW_MS;
+}
+
+/**
+ * Remove a comment with one retry on transient Reddit API errors
+ */
+async function removeCommentWithRetry(
+  commentAPI: Comment,
+  username: string,
+  score: number
+): Promise<void> {
+  for (let attempt = 1; attempt <= REMOVE_ATTEMPTS; attempt++) {
+    try {
+      await commentAPI.remove();
+      logger.comment.info(`u/${username}: Removed ${commentAPI.id} (score=${score})`);
+      return;
+    } catch (e) {
+      logger.comment.error(
+        `u/${username}: Error removing ${commentAPI.id} (attempt ${attempt}/${REMOVE_ATTEMPTS})`,
+        e
+      );
+      if (attempt < REMOVE_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, REMOVE_RETRY_DELAY_MS));
+      }
+    }
+  }
+}
 
 /**
  * Track and action new comments
@@ -23,8 +87,8 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
     throw new Error('Missing `user` in onCommentSubmit');
   }
 
-  // Ignore comments from AutoModerator or subreddit mod team account
-  if (user.name == "AutoModerator" || (user.name == `${event.subreddit!.name}-ModTeam`)) {
+  // Ignore comments from system accounts (AutoModerator, ModTeam, deleted, or app account)
+  if (isIgnoredSystemUser(user.name, event.subreddit?.name, context.appSlug)) {
     return;
   }
 
@@ -39,42 +103,41 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
   }
 
   const settings = await getAppSettings(context.settings);
-  const flag_ignored = settings.ignoredMods ? "*" : "";
+  const flag_ignored = parseIgnoredMods(settings.ignoredMods).size > 0 ? "*" : "";
 
   // Action comment, if enabled and eligible
   if (settings.reportComments || settings.removeComments) {
     if (data.comment_ids.length >= MIN_NUM_COMMENTS) {
-
       // Recalculate score if app settings were changed since last scoring
-      if (settings.numComments != data.numComments_for_score) {
+      if (settings.numComments !== data.numComments_for_score) {
         data.score = calculateScore(data, settings.numComments);
         logger.comment.debug(`u/${user.name}: Recalculated score on settings change (score=${data.score})`);
       }
 
-      if (data.score >= Math.min(settings.reportThreshold, settings.removeThreshold)) {
+      const shouldReport = settings.reportComments && data.score >= settings.reportThreshold;
+      const shouldRemove = settings.removeComments && data.score >= settings.removeThreshold;
+
+      if (shouldReport || shouldRemove) {
         const commentAPI = await context.reddit.getCommentById(comment.id);
 
         // Report
-        if (settings.reportComments && data.score >= settings.reportThreshold) {
-          const score_fmt = data.score.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 2 });
+        if (shouldReport) {
+          const score_fmt = formatScore(data.score, 2);
           const num_recent_comments = Math.min(data.comment_ids.length, settings.numComments);
-          const num_recent_removed = num_recent_comments * data.score;
+          const num_recent_removed = Math.round(num_recent_comments * data.score);
           await context.reddit
             .report(commentAPI, {
               reason: `Bad User Score (${score_fmt}: ${num_recent_removed}${flag_ignored} ` +
                       `of ${num_recent_comments} recent comments removed)`,
             })
-            .then(() => logger.comment.info(`u/${user.name}: Reported ${commentAPI.id} (score=${data!.score})`) )
+            .then(() => logger.comment.info(`u/${user.name}: Reported ${commentAPI.id} (score=${data.score})`))
             .catch((e) => logger.comment.error(`u/${user.name}: Error reporting ${commentAPI.id}`, e));
         }
 
         // Remove
-        if (settings.removeComments && data.score >= settings.removeThreshold) {
-          if (!commentAPI.removed || !commentAPI.spam) {
-            await commentAPI
-              .remove()
-              .then(() => logger.comment.info(`u/${user.name}: Removed ${commentAPI.id} (score=${data!.score})`) )
-              .catch((e) => logger.comment.error(`u/${user.name}: Error removing ${commentAPI.id}`, e));
+        if (shouldRemove) {
+          if (!commentAPI.removed && !commentAPI.spam) {
+            await removeCommentWithRetry(commentAPI, user.name, data.score);
           } else {
             logger.comment.debug(`u/${user.name}: ${commentAPI.id} is already removed, skipping`);
           }
@@ -113,7 +176,7 @@ export async function onModAction(event: ModAction, context: TriggerContext) {
   }
 
   // We only care about comment removals and approvals
-  if (action != "removecomment" && action != "spamcomment" && action != "approvecomment") {
+  if (!TRACKED_MOD_ACTIONS.has(action)) {
     return;
   }
 
@@ -127,12 +190,8 @@ export async function onModAction(event: ModAction, context: TriggerContext) {
     throw new Error('Missing `user` in onModAction');
   }
 
-  // Ignore actions targeting AutoModerator, subreddit mod team accounts, or deleted accounts
-  if (
-    user.name == "AutoModerator" ||
-    user.name == `${event.subreddit!.name}-ModTeam` ||
-    user.name == "[deleted]"
-  ) {
+  // Ignore actions targeting AutoModerator, subreddit mod team accounts, deleted accounts, or app account
+  if (isIgnoredSystemUser(user.name, event.subreddit?.name, context.appSlug)) {
     return;
   }
 
@@ -143,9 +202,8 @@ export async function onModAction(event: ModAction, context: TriggerContext) {
 
   // Parse ignored mods
   const settings = await getAppSettings(context.settings);
-  const ignoredMods = settings.ignoredMods.replace(/(\/?u\/)|\s/g, ""); // Strip out user tags and spaces
-  const ignoredModsList = (ignoredMods == "") ? [] : ignoredMods.toLowerCase().split(",");
-  if (ignoredModsList.includes(moderator.name.toLowerCase())) {
+  const ignoredModsSet = parseIgnoredMods(settings.ignoredMods);
+  if (ignoredModsSet.has(moderator.name.toLowerCase())) {
     logger.modaction.debug(
       `u/${user.name}: Skipped ${action} on ${comment.id}, ` +
       `actions by u/${moderator.name} are ignored`
@@ -153,14 +211,18 @@ export async function onModAction(event: ModAction, context: TriggerContext) {
     return;
   }
 
-  let data = await getUserData(user.name, context.redis);
+  const data = await getUserData(user.name, context.redis);
 
   // If user data doesn't exist or the comment is missing from tracked
   // comments, then delay processing the mod action to allow for comment
-  // tracking to complete. This helps address the race condition that 
+  // tracking to complete. This helps address the race condition that
   // exists between the CommentSubmit and ModAction triggers.
-  if (!data || !(data.comment_ids.includes(comment.id))) {
-    if (moderator.name == "AutoModerator" || moderator.name == "reddit") {
+  if (!data || !data.comment_ids.includes(comment.id)) {
+    const shouldDelay =
+      AUTO_DELAY_MODERATORS.has(moderator.name.toLowerCase()) ||
+      isRecentComment(comment.createdAt);
+
+    if (shouldDelay) {
       const now = new Date();
       const delay = new Date(now.getTime() + DELAY_MODACTION_BY * 1000);
       await context.scheduler.runJob({
@@ -229,15 +291,15 @@ async function processModAction(
     return;
   }
 
-  if (!(data.comment_ids.includes(comment_id))) {
+  if (!data.comment_ids.includes(comment_id)) {
     logger.modaction.warn(`u/${username}: Skipped ${action}${byMod} on ${comment_id}, missing from tracked comments`);
     return;
   }
 
   const settings = await getAppSettings(context.settings);
-  const flag_ignored = settings.ignoredMods ? "*" : "";
+  const flag_ignored = parseIgnoredMods(settings.ignoredMods).size > 0 ? "*" : "";
 
-  if (action == "removecomment" || action == "spamcomment") {
+  if (action === "removecomment" || action === "spamcomment") {
     if (!data.removed_comment_ids.includes(comment_id)) {
       data.removed_comment_ids.push(comment_id); // Track comment
       data.removed_comment_ids = trimArray(data.removed_comment_ids);
@@ -252,8 +314,8 @@ async function processModAction(
       logger.modaction.debug(`u/${username}: Skipped ${action}${byMod} on ${comment_id}, already tracked in removed comments`);
     }
   }
-  
-  if (action == "approvecomment") {
+
+  if (action === "approvecomment") {
     if (data.removed_comment_ids.includes(comment_id)) {
       const index = data.removed_comment_ids.indexOf(comment_id);
       data.removed_comment_ids.splice(index, 1); // Stop tracking comment
@@ -292,7 +354,7 @@ export async function onDelayedModAction(event: ScheduledJobEvent<JSONObject>, c
 
 /**
  * Show current User Score for target author
- * @param _event A MenuItemOnPressEvent object
+ * @param event A MenuItemOnPressEvent object
  * @param context A Context object
  */
 export async function showUserScore(event: MenuItemOnPressEvent, context: Context) {
@@ -300,24 +362,39 @@ export async function showUserScore(event: MenuItemOnPressEvent, context: Contex
     throw new Error("Improper `event.targetId` in showUserScore");
   }
 
-  const mod = await context.reddit.getCurrentUser();
+  const modUsername = (await context.reddit.getCurrentUsername()) ?? "unknown";
 
   const comment = await context.reddit.getCommentById(event.targetId);
   const username = comment.authorName;
 
+  if (!username || username.toLowerCase() === "[deleted]") {
+    context.ui.showToast({
+      appearance: "neutral",
+      text: "User Score unavailable (Comment author is deleted)",
+    });
+    logger.app.info(`u/${modUsername} requested score on ${event.targetId} (Author deleted)`);
+    return;
+  }
+
   const data = await getUserData(username, context.redis);
 
-  if (!data || data.comment_ids.length == 0) {
-    context.ui.showToast("User Score not yet assigned (No tracked comments)");
-    logger.app.info(`u/${mod!.username} requested u/${username} (No tracked comments)`);
+  if (!data || data.comment_ids.length === 0) {
+    context.ui.showToast({
+      appearance: "neutral",
+      text: "User Score not yet assigned (No tracked comments)",
+    });
+    logger.app.info(`u/${modUsername} requested u/${username} (No tracked comments)`);
     return;
   }
 
   if (data.comment_ids.length < MIN_NUM_COMMENTS) {
-    context.ui.showToast(`User Score not yet assigned (Only ${data.comment_ids.length} ` +
-                         `tracked comment${data.comment_ids.length > 1 ? 's' : ''})`);
+    context.ui.showToast({
+      appearance: "neutral",
+      text: `User Score not yet assigned (Only ${data.comment_ids.length} ` +
+            `tracked comment${data.comment_ids.length > 1 ? 's' : ''})`,
+    });
     logger.app.info(
-      `u/${mod!.username} requested u/${username} (Insufficient history, ` +
+      `u/${modUsername} requested u/${username} (Insufficient history, ` +
       `only ${data.comment_ids.length} tracked comment` +
       `${data.comment_ids.length > 1 ? 's' : ''})`
     );
@@ -326,23 +403,26 @@ export async function showUserScore(event: MenuItemOnPressEvent, context: Contex
 
   // Recalculate score if app settings were changed since last scoring
   const settings = await getAppSettings(context.settings);
-  if (settings.numComments != data.numComments_for_score) {
+  if (settings.numComments !== data.numComments_for_score) {
     data.score = calculateScore(data, settings.numComments);
+    data.numComments_for_score = settings.numComments;
     await storeScore(data, context.redis);
     logger.app.debug(`u/${username}: Recalculated score on settings change (score=${data.score})`);
   }
 
-  const score_fmt = data.score.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 2 });
+  const score_fmt = formatScore(data.score, 2);
   const num_recent_comments = Math.min(data.comment_ids.length, settings.numComments);
-  const num_recent_removed = num_recent_comments * data.score;
-  const flag_ignored = settings.ignoredMods ? "*" : "";
-  const msg_ignored = settings.ignoredMods ? "; actions by some mods excluded" : "";
+  const num_recent_removed = Math.round(num_recent_comments * data.score);
+  const hasIgnoredMods = parseIgnoredMods(settings.ignoredMods).size > 0;
+  const flag_ignored = hasIgnoredMods ? "*" : "";
+  const msg_ignored = hasIgnoredMods ? "; actions by some mods excluded" : "";
 
-  context.ui.showToast(
-    `User Score: ${score_fmt} (${num_recent_removed}${flag_ignored} of ` +
-    `${num_recent_comments} recent comments removed${msg_ignored})`
-  );
-  logger.app.info(`u/${mod!.username} requested u/${username} (score=${score_fmt})`);
+  context.ui.showToast({
+    appearance: "neutral",
+    text: `User Score: ${score_fmt} (${num_recent_removed}${flag_ignored} of ` +
+          `${num_recent_comments} recent comments removed${msg_ignored})`,
+  });
+  logger.app.info(`u/${modUsername} requested u/${username} (score=${score_fmt})`);
 }
 
 /**
@@ -353,16 +433,18 @@ export async function showUserScore(event: MenuItemOnPressEvent, context: Contex
  */
 export async function generateReport(_event: MenuItemOnPressEvent, context: Context) {
   const startTime = Date.now();
-  const currentUser = await context.reddit.getCurrentUsername();
+  const currentUser = (await context.reddit.getCurrentUsername()) ?? "unknown";
   const subreddit = await context.reddit.getCurrentSubreddit();
   logger.report.info(`u/${currentUser} requested a report for r/${subreddit.name}`);
 
   const settings = await getAppSettings(context.settings);
-
   const histogram = await getHistogram(context.redis);
 
-  if (histogram.count == 0) {
-    context.ui.showToast("No tracked users!");
+  if (histogram.count === 0) {
+    context.ui.showToast({
+      appearance: "neutral",
+      text: "No tracked users!",
+    });
     logger.report.warn(`No tracked users in r/${subreddit.name}; skipping report`);
     return;
   }
@@ -385,6 +467,13 @@ export async function generateReport(_event: MenuItemOnPressEvent, context: Cont
     });
   }
 
+  const emptyChartText =
+    histogram.count_scored === 0
+      ? "    No scored users\n"
+      : "    All scored users have a 0.0 score\n";
+
+  const meanLabel = histogram.is_mean_estimated ? "Mean Score (estimated)" : "Mean Score";
+
   const body =
     `**Overview**\n\n` +
     `* Tracked Users: ${histogram.count.toLocaleString("en-US")}${
@@ -394,24 +483,22 @@ export async function generateReport(_event: MenuItemOnPressEvent, context: Cont
     `* Scored Users: ${histogram.count_scored.toLocaleString("en-US")}\n\n` +
     `**User Score Distribution** (Best viewed on desktop)\n\n` +
     `${
-      (chart == "") ? "    No scored users\n" : `${chart}\n` +
-      `* Mean Score: ${histogram.mean.toLocaleString("en-US", 
-        { minimumFractionDigits: 1, maximumFractionDigits: 3 }
-      )}\n` +
-      `* Median Score: ${histogram.median.toLocaleString("en-US", 
-        { minimumFractionDigits: 1, maximumFractionDigits: 3 }
-      )}\n\n`
+      chart === ""
+        ? emptyChartText
+        : `${chart}\n` +
+          `* ${meanLabel}: ${formatScore(histogram.mean, 3)}\n` +
+          `* Median Score: ${formatScore(histogram.median, 3)}\n\n`
     }\n` +
     `**Settings** ([Edit](https://developers.reddit.com/r/${subreddit.name}/apps/user-scorer))\n\n` +
     `* Number of Comments: ${settings.numComments}\n` +
     `* Comment Reporting: ${
-      settings.reportComments ? `Enabled (${settings.reportThreshold} threshold)` : "Disabled"
+      settings.reportComments ? `Enabled (${formatScore(settings.reportThreshold, 3)} threshold)` : "Disabled"
     }\n` +
     `* Comment Removal: ${
-      settings.removeComments ? `Enabled (${settings.removeThreshold} threshold)` : "Disabled"
+      settings.removeComments ? `Enabled (${formatScore(settings.removeThreshold, 3)} threshold)` : "Disabled"
     }\n` +
     `* Ignored Moderators: ${
-      (settings.ignoredMods) ? `${settings.ignoredMods}` : "None"
+      settings.ignoredMods ? `${settings.ignoredMods}` : "None"
     }\n\n` +
     `*Generated by [User Scorer](https://developers.reddit.com/apps/user-scorer). ` +
     `Report requested by u/${currentUser}.*`;
@@ -424,10 +511,16 @@ export async function generateReport(_event: MenuItemOnPressEvent, context: Cont
     })
     .then(() => {
       logger.report.info(`Sent report modmail for r/${subreddit.name} (${Date.now() - startTime}ms total)`);
-      context.ui.showToast("Check Modmail for the report!");
+      context.ui.showToast({
+        appearance: "success",
+        text: "Check Modmail for the report!",
+      });
     })
     .catch((e) => {
       logger.report.error("Error sending report modmail", e);
-      context.ui.showToast("Error generating report!");
+      context.ui.showToast({
+        appearance: "neutral",
+        text: "Error generating report!",
+      });
     });
 }

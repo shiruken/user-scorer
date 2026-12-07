@@ -59,11 +59,12 @@ interface MockContextOptions {
   settings?: Partial<AppSettings>;
   userHashes?: Record<string, Record<string, string>>;
   commentAPI?: ReturnType<typeof makeMockCommentAPI>;
-  currentUser?: { username: string };
-  currentUsername?: string;
+  currentUsername?: string | undefined;
   subreddit?: { id: string; name: string };
-  zRangeImpl?: (key: string, min: number, max: number) => Promise<Array<{ member: string; score: number }>>;
-  zCardValue?: number;
+  appSlug?: string;
+  sortedUsers?: Array<{ member: string; score: number }>;
+  zCardOverride?: number;
+  zRangeOverride?: (key: string, start: number, stop: number) => Promise<Array<{ member: string; score: number }>>;
 }
 
 function createMockContext(options: MockContextOptions = {}) {
@@ -73,8 +74,10 @@ function createMockContext(options: MockContextOptions = {}) {
     store[k] = { ...v };
   }
 
+  const sortedUsers = [...(options.sortedUsers ?? [])].sort((a, b) => a.score - b.score);
   const commentAPI = options.commentAPI ?? makeMockCommentAPI();
   const subreddit = options.subreddit ?? { id: "t5_sub1", name: "testsub" };
+  const currentUsername = "currentUsername" in options ? options.currentUsername : "mod1";
 
   const redis = {
     hSet: vi.fn().mockImplementation(async (key: string, fields: Record<string, string>) => {
@@ -85,17 +88,20 @@ function createMockContext(options: MockContextOptions = {}) {
       return store[key] ? { ...store[key] } : {};
     }),
     zAdd: vi.fn().mockResolvedValue(1),
-    zRange: vi
-      .fn()
-      .mockImplementation(options.zRangeImpl ?? (async () => [])),
-    zCard: vi.fn().mockResolvedValue(options.zCardValue ?? 0),
+    zRange: vi.fn().mockImplementation(
+      options.zRangeOverride ??
+        (async (_key: string, start: number, stop: number) => {
+          const end = stop < 0 ? sortedUsers.length + stop : stop;
+          return sortedUsers.slice(start, end + 1);
+        })
+    ),
+    zCard: vi.fn().mockResolvedValue(options.zCardOverride ?? sortedUsers.length),
   };
 
   const reddit = {
     getCommentById: vi.fn().mockResolvedValue(commentAPI),
     report: vi.fn().mockResolvedValue(undefined),
-    getCurrentUser: vi.fn().mockResolvedValue(options.currentUser ?? { username: "mod1" }),
-    getCurrentUsername: vi.fn().mockResolvedValue(options.currentUsername ?? "mod1"),
+    getCurrentUsername: vi.fn().mockResolvedValue(currentUsername),
     getCurrentSubreddit: vi.fn().mockResolvedValue(subreddit),
     modMail: {
       createModInboxConversation: vi.fn().mockResolvedValue("conv_123"),
@@ -115,6 +121,7 @@ function createMockContext(options: MockContextOptions = {}) {
   };
 
   const context = {
+    appSlug: options.appSlug ?? "user-scorer",
     redis,
     reddit,
     settings,
@@ -137,7 +144,7 @@ function makeCommentSubmitEvent(overrides: Partial<CommentSubmit> = {}): Comment
 function makeModActionEvent(overrides: Partial<ModAction> = {}): ModAction {
   return {
     action: "removecomment",
-    targetComment: { id: "t1_1" },
+    targetComment: { id: "t1_1", createdAt: 0 },
     targetUser: { id: "t2_user1", name: "testuser" },
     moderator: { id: "t2_mod1", name: "mod1" },
     subreddit: { id: "t5_sub1", name: "testsub" },
@@ -148,12 +155,13 @@ function makeModActionEvent(overrides: Partial<ModAction> = {}): ModAction {
 describe("handlers", () => {
   beforeEach(() => {
     vi.spyOn(console, "debug").mockImplementation(() => {});
-    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "info").mockImplementation(() => {});
     vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -170,17 +178,15 @@ describe("handlers", () => {
       ).rejects.toThrow("Missing `user` in onCommentSubmit");
     });
 
-    it("ignores comments from AutoModerator and subreddit ModTeam account", async () => {
+    it("ignores comments from AutoModerator, ModTeam, [deleted], and the app account", async () => {
       const { context, redis } = createMockContext();
 
-      await onCommentSubmit(
-        makeCommentSubmitEvent({ author: { id: "t2_am", name: "AutoModerator" } as never }),
-        context
-      );
-      await onCommentSubmit(
-        makeCommentSubmitEvent({ author: { id: "t2_mt", name: "testsub-ModTeam" } as never }),
-        context
-      );
+      for (const name of ["AutoModerator", "testsub-ModTeam", "[deleted]", "user-scorer"]) {
+        await onCommentSubmit(
+          makeCommentSubmitEvent({ author: { id: "t2_sys", name } as never }),
+          context
+        );
+      }
 
       expect(redis.hGetAll).not.toHaveBeenCalled();
       expect(redis.hSet).not.toHaveBeenCalled();
@@ -222,7 +228,7 @@ describe("handlers", () => {
       expect(redis.hSet).not.toHaveBeenCalled();
     });
 
-    it("logs error and skips actions when both reportComments and removeComments are disabled", async () => {
+    it("logs warning and skips actions when both reportComments and removeComments are disabled", async () => {
       const existing: UserData = {
         id: "t2_user1",
         name: "testuser",
@@ -242,21 +248,25 @@ describe("handlers", () => {
         "[comment] No actions are enabled in app Installation Settings"
       );
       expect(reddit.getCommentById).not.toHaveBeenCalled();
-      // Comment is still tracked
       expect(redis.hSet).toHaveBeenCalled();
     });
 
-    it("does not fetch comment when score is below both thresholds", async () => {
+    it("does not fetch comment when score only exceeds a disabled action's threshold", async () => {
       const existing: UserData = {
         id: "t2_user1",
         name: "testuser",
         comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
-        removed_comment_ids: ["t1_1"],
-        score: 0.2,
+        removed_comment_ids: ["t1_1", "t1_2"],
+        score: 0.4,
         numComments_for_score: 10,
       };
       const { context, reddit } = createMockContext({
-        settings: { reportComments: true, reportThreshold: 0.4, removeComments: true, removeThreshold: 0.6 },
+        settings: {
+          reportComments: false,
+          reportThreshold: 0.2,
+          removeComments: true,
+          removeThreshold: 0.6,
+        },
         userHashes: { testuser: makeHashFromUserData(existing) },
       });
 
@@ -266,17 +276,19 @@ describe("handlers", () => {
       expect(reddit.report).not.toHaveBeenCalled();
     });
 
-    it("reports comment when reportComments is enabled and score >= reportThreshold", async () => {
+    it("reports comment with rounded removed count when reportComments is enabled and score >= reportThreshold", async () => {
+      // 29 comments with 1 removed -> 29 * (1/29) = 0.9999999999999999 without Math.round
+      const ids = Array.from({ length: 29 }, (_, i) => `t1_${i + 1}`);
       const existing: UserData = {
         id: "t2_user1",
         name: "testuser",
-        comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
-        removed_comment_ids: ["t1_1", "t1_2"],
-        score: 0.4,
-        numComments_for_score: 10,
+        comment_ids: ids,
+        removed_comment_ids: ["t1_1"],
+        score: 1 / 29,
+        numComments_for_score: 50,
       };
       const { context, reddit, commentAPI } = createMockContext({
-        settings: { reportComments: true, reportThreshold: 0.4, removeComments: false },
+        settings: { numComments: 50, reportComments: true, reportThreshold: 0.01, removeComments: false },
         userHashes: { testuser: makeHashFromUserData(existing) },
       });
 
@@ -284,12 +296,12 @@ describe("handlers", () => {
 
       expect(reddit.getCommentById).toHaveBeenCalledWith("t1_new");
       expect(reddit.report).toHaveBeenCalledWith(commentAPI, {
-        reason: "Bad User Score (0.4: 2 of 5 recent comments removed)",
+        reason: "Bad User Score (0.03: 1 of 29 recent comments removed)",
       });
       expect(commentAPI.remove).not.toHaveBeenCalled();
     });
 
-    it("appends asterisk to report reason when ignoredMods is set", async () => {
+    it("appends asterisk to report reason when ignoredMods has entries", async () => {
       const existing: UserData = {
         id: "t2_user1",
         name: "testuser",
@@ -340,7 +352,7 @@ describe("handlers", () => {
       expect(commentAPI.remove).toHaveBeenCalledTimes(1);
     });
 
-    it("skips removing comment if already marked removed and spam", async () => {
+    it("skips removing comment if already removed OR already marked as spam", async () => {
       const existing: UserData = {
         id: "t2_user1",
         name: "testuser",
@@ -349,20 +361,61 @@ describe("handlers", () => {
         score: 0.6,
         numComments_for_score: 10,
       };
-      const commentAPI = makeMockCommentAPI({ removed: true, spam: true });
+
+      const removedOnly = makeMockCommentAPI({ removed: true, spam: false });
+      const { context: ctxRemoved } = createMockContext({
+        settings: { reportComments: false, removeComments: true, removeThreshold: 0.6 },
+        userHashes: { testuser: makeHashFromUserData(existing) },
+        commentAPI: removedOnly,
+      });
+      await onCommentSubmit(makeCommentSubmitEvent(), ctxRemoved);
+      expect(removedOnly.remove).not.toHaveBeenCalled();
+
+      const spamOnly = makeMockCommentAPI({ removed: false, spam: true });
+      const { context: ctxSpam } = createMockContext({
+        settings: { reportComments: false, removeComments: true, removeThreshold: 0.6 },
+        userHashes: { testuser: makeHashFromUserData(existing) },
+        commentAPI: spamOnly,
+      });
+      await onCommentSubmit(makeCommentSubmitEvent(), ctxSpam);
+      expect(spamOnly.remove).not.toHaveBeenCalled();
+    });
+
+    it("retries comment removal once on transient failure and succeeds on second attempt", async () => {
+      vi.useFakeTimers();
+      const existing: UserData = {
+        id: "t2_user1",
+        name: "testuser",
+        comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
+        removed_comment_ids: ["t1_1", "t1_2", "t1_3"],
+        score: 0.6,
+        numComments_for_score: 10,
+      };
+      const commentAPI = makeMockCommentAPI({
+        remove: vi
+          .fn()
+          .mockRejectedValueOnce(new Error("transient error"))
+          .mockResolvedValueOnce(undefined),
+      });
       const { context } = createMockContext({
         settings: { reportComments: false, removeComments: true, removeThreshold: 0.6 },
         userHashes: { testuser: makeHashFromUserData(existing) },
         commentAPI,
       });
 
-      await onCommentSubmit(makeCommentSubmitEvent(), context);
+      const promise = onCommentSubmit(makeCommentSubmitEvent(), context);
+      await vi.advanceTimersByTimeAsync(1000);
+      await promise;
 
-      expect(commentAPI.remove).not.toHaveBeenCalled();
+      expect(commentAPI.remove).toHaveBeenCalledTimes(2);
+      expect(console.error).toHaveBeenCalledWith(
+        "[comment] u/testuser: Error removing t1_new (attempt 1/2)",
+        expect.any(Error)
+      );
+      expect(console.info).toHaveBeenCalledWith("[comment] u/testuser: Removed t1_new (score=0.6)");
     });
 
     it("recalculates score before actioning when numComments setting changed", async () => {
-      // Last 5 comments have 0 removals, but older 5 had 4 removals -> stored score for 10 was 0.4
       const existing: UserData = {
         id: "t2_user1",
         name: "testuser",
@@ -378,12 +431,12 @@ describe("handlers", () => {
 
       await onCommentSubmit(makeCommentSubmitEvent(), context);
 
-      // Recalculated score for last 5 is 0.0, so it must NOT report
       expect(reddit.getCommentById).not.toHaveBeenCalled();
       expect(reddit.report).not.toHaveBeenCalled();
     });
 
-    it("handles report and remove errors gracefully and still tracks the comment", async () => {
+    it("handles persistent report and remove errors gracefully and still tracks the comment", async () => {
+      vi.useFakeTimers();
       const existing: UserData = {
         id: "t2_user1",
         name: "testuser",
@@ -407,13 +460,20 @@ describe("handlers", () => {
       });
       reddit.report.mockRejectedValue(new Error("report failed"));
 
-      await expect(onCommentSubmit(makeCommentSubmitEvent(), context)).resolves.toBeUndefined();
+      const promise = onCommentSubmit(makeCommentSubmitEvent(), context);
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(promise).resolves.toBeUndefined();
+
       expect(console.error).toHaveBeenCalledWith(
         "[comment] u/testuser: Error reporting t1_new",
         expect.any(Error)
       );
       expect(console.error).toHaveBeenCalledWith(
-        "[comment] u/testuser: Error removing t1_new",
+        "[comment] u/testuser: Error removing t1_new (attempt 1/2)",
+        expect.any(Error)
+      );
+      expect(console.error).toHaveBeenCalledWith(
+        "[comment] u/testuser: Error removing t1_new (attempt 2/2)",
         expect.any(Error)
       );
       expect(redis.hSet).toHaveBeenCalled();
@@ -472,10 +532,10 @@ describe("handlers", () => {
       expect(redis.hGetAll).not.toHaveBeenCalled();
     });
 
-    it("ignores actions targeting AutoModerator, ModTeam, or [deleted]", async () => {
+    it("ignores actions targeting AutoModerator, ModTeam, [deleted], or app account", async () => {
       const { context, redis } = createMockContext();
 
-      for (const name of ["AutoModerator", "testsub-ModTeam", "[deleted]"]) {
+      for (const name of ["AutoModerator", "testsub-ModTeam", "[deleted]", "user-scorer"]) {
         await onModAction(
           makeModActionEvent({ targetUser: { id: "t2_x", name } as never }),
           context
@@ -525,14 +585,52 @@ describe("handlers", () => {
       }
     });
 
-    it("logs debug skip without scheduling when user/comment is untracked and mod is a human moderator", async () => {
+    it("schedules delayedModAction for any moderator when untracked comment was created recently (seconds or ms)", async () => {
       const { context, scheduler } = createMockContext();
 
-      await onModAction(makeModActionEvent(), context);
+      // createdAt in seconds (5s ago)
+      await onModAction(
+        makeModActionEvent({
+          targetComment: { id: "t1_recent_sec", createdAt: Math.floor(Date.now() / 1000) - 5 } as never,
+          moderator: { id: "t2_m", name: "other-mod-bot" } as never,
+        }),
+        context
+      );
+
+      // createdAt in milliseconds (5s ago)
+      await onModAction(
+        makeModActionEvent({
+          targetComment: { id: "t1_recent_ms", createdAt: Date.now() - 5000 } as never,
+          moderator: { id: "t2_m", name: "human_mod" } as never,
+        }),
+        context
+      );
+
+      expect(scheduler.runJob).toHaveBeenCalledTimes(2);
+    });
+
+    it("logs debug skip without scheduling when untracked comment is old or missing createdAt and mod is human", async () => {
+      const { context, scheduler } = createMockContext();
+
+      await onModAction(
+        makeModActionEvent({
+          targetComment: { id: "t1_1", createdAt: Date.now() - 120_000 } as never,
+        }),
+        context
+      );
+      await onModAction(
+        makeModActionEvent({
+          targetComment: { id: "t1_2", createdAt: 0 } as never,
+        }),
+        context
+      );
 
       expect(scheduler.runJob).not.toHaveBeenCalled();
       expect(console.debug).toHaveBeenCalledWith(
         "[debug] [modaction] u/testuser: Skipped removecomment on t1_1 by u/mod1, user or comment not tracked"
+      );
+      expect(console.debug).toHaveBeenCalledWith(
+        "[debug] [modaction] u/testuser: Skipped removecomment on t1_2 by u/mod1, user or comment not tracked"
       );
     });
 
@@ -550,14 +648,20 @@ describe("handlers", () => {
         userHashes: { testuser: makeHashFromUserData(existing) },
       });
 
-      await onModAction(makeModActionEvent({ action: "removecomment", targetComment: { id: "t1_1" } as never }), context);
+      await onModAction(
+        makeModActionEvent({ action: "removecomment", targetComment: { id: "t1_1" } as never }),
+        context
+      );
       expect(JSON.parse(store.testuser.removed_comment_ids)).toEqual(["t1_1"]);
       expect(Number(store.testuser.score)).toBe(0.2);
-      expect(console.log).toHaveBeenCalledWith(
+      expect(console.info).toHaveBeenCalledWith(
         "[modaction] u/testuser: removecomment by u/mod1 on t1_1 (comments=5, removed=1*, score=0.2)"
       );
 
-      await onModAction(makeModActionEvent({ action: "spamcomment", targetComment: { id: "t1_2" } as never }), context);
+      await onModAction(
+        makeModActionEvent({ action: "spamcomment", targetComment: { id: "t1_2" } as never }),
+        context
+      );
       expect(JSON.parse(store.testuser.removed_comment_ids)).toEqual(["t1_1", "t1_2"]);
       expect(Number(store.testuser.score)).toBe(0.4);
       expect(redis.zAdd).toHaveBeenLastCalledWith(USERS_KEY, { member: "testuser", score: 0.4 });
@@ -576,7 +680,10 @@ describe("handlers", () => {
         userHashes: { testuser: makeHashFromUserData(existing) },
       });
 
-      await onModAction(makeModActionEvent({ action: "removecomment", targetComment: { id: "t1_1" } as never }), context);
+      await onModAction(
+        makeModActionEvent({ action: "removecomment", targetComment: { id: "t1_1" } as never }),
+        context
+      );
 
       expect(redis.hSet).not.toHaveBeenCalled();
     });
@@ -594,7 +701,10 @@ describe("handlers", () => {
         userHashes: { testuser: makeHashFromUserData(existing) },
       });
 
-      await onModAction(makeModActionEvent({ action: "approvecomment", targetComment: { id: "t1_1" } as never }), context);
+      await onModAction(
+        makeModActionEvent({ action: "approvecomment", targetComment: { id: "t1_1" } as never }),
+        context
+      );
 
       expect(JSON.parse(store.testuser.removed_comment_ids)).toEqual(["t1_2"]);
       expect(Number(store.testuser.score)).toBe(0.2);
@@ -613,7 +723,10 @@ describe("handlers", () => {
         userHashes: { testuser: makeHashFromUserData(existing) },
       });
 
-      await onModAction(makeModActionEvent({ action: "approvecomment", targetComment: { id: "t1_1" } as never }), context);
+      await onModAction(
+        makeModActionEvent({ action: "approvecomment", targetComment: { id: "t1_1" } as never }),
+        context
+      );
 
       expect(redis.hSet).not.toHaveBeenCalled();
     });
@@ -737,14 +850,33 @@ describe("handlers", () => {
       ).rejects.toThrow("Improper `event.targetId` in showUserScore");
     });
 
+    it("shows unavailable toast when comment author is deleted and handles missing currentUsername", async () => {
+      const { context, ui, redis } = createMockContext({
+        currentUsername: undefined,
+        commentAPI: makeMockCommentAPI({ authorName: "[deleted]" }),
+      });
+
+      await showUserScore({ targetId: "t1_del" } as MenuItemOnPressEvent, context);
+
+      expect(redis.hGetAll).not.toHaveBeenCalled();
+      expect(ui.showToast).toHaveBeenCalledWith({
+        appearance: "neutral",
+        text: "User Score unavailable (Comment author is deleted)",
+      });
+      expect(console.info).toHaveBeenCalledWith(
+        "[app] u/unknown requested score on t1_del (Author deleted)"
+      );
+    });
+
     it("shows unassigned toast when user has no tracked comments", async () => {
       const { context, ui } = createMockContext();
 
       await showUserScore({ targetId: "t1_abc" } as MenuItemOnPressEvent, context);
 
-      expect(ui.showToast).toHaveBeenCalledWith(
-        "User Score not yet assigned (No tracked comments)"
-      );
+      expect(ui.showToast).toHaveBeenCalledWith({
+        appearance: "neutral",
+        text: "User Score not yet assigned (No tracked comments)",
+      });
     });
 
     it("shows insufficient history toast with singular and plural grammar", async () => {
@@ -761,9 +893,10 @@ describe("handlers", () => {
       });
 
       await showUserScore({ targetId: "t1_1" } as MenuItemOnPressEvent, ctx1);
-      expect(ui1.showToast).toHaveBeenCalledWith(
-        "User Score not yet assigned (Only 1 tracked comment)"
-      );
+      expect(ui1.showToast).toHaveBeenCalledWith({
+        appearance: "neutral",
+        text: "User Score not yet assigned (Only 1 tracked comment)",
+      });
 
       const threeComments: UserData = {
         ...oneComment,
@@ -774,9 +907,10 @@ describe("handlers", () => {
       });
 
       await showUserScore({ targetId: "t1_1" } as MenuItemOnPressEvent, ctx3);
-      expect(ui3.showToast).toHaveBeenCalledWith(
-        "User Score not yet assigned (Only 3 tracked comments)"
-      );
+      expect(ui3.showToast).toHaveBeenCalledWith({
+        appearance: "neutral",
+        text: "User Score not yet assigned (Only 3 tracked comments)",
+      });
     });
 
     it("shows formatted score toast with and without ignoredMods note", async () => {
@@ -793,21 +927,23 @@ describe("handlers", () => {
         userHashes: { testuser: makeHashFromUserData(existing) },
       });
       await showUserScore({ targetId: "t1_1" } as MenuItemOnPressEvent, ctxPlain);
-      expect(uiPlain.showToast).toHaveBeenCalledWith(
-        "User Score: 0.4 (2 of 5 recent comments removed)"
-      );
+      expect(uiPlain.showToast).toHaveBeenCalledWith({
+        appearance: "neutral",
+        text: "User Score: 0.4 (2 of 5 recent comments removed)",
+      });
 
       const { context: ctxIgnored, ui: uiIgnored } = createMockContext({
         settings: { ignoredMods: "AutoModerator" },
         userHashes: { testuser: makeHashFromUserData(existing) },
       });
       await showUserScore({ targetId: "t1_1" } as MenuItemOnPressEvent, ctxIgnored);
-      expect(uiIgnored.showToast).toHaveBeenCalledWith(
-        "User Score: 0.4 (2* of 5 recent comments removed; actions by some mods excluded)"
-      );
+      expect(uiIgnored.showToast).toHaveBeenCalledWith({
+        appearance: "neutral",
+        text: "User Score: 0.4 (2* of 5 recent comments removed; actions by some mods excluded)",
+      });
     });
 
-    it("recalculates and persists score when numComments setting changed", async () => {
+    it("recalculates and persists both score and numComments_for_score when numComments setting changed", async () => {
       const existing: UserData = {
         id: "t2_user1",
         name: "testuser",
@@ -823,21 +959,28 @@ describe("handlers", () => {
 
       await showUserScore({ targetId: "t1_10" } as MenuItemOnPressEvent, context);
 
-      expect(redis.hSet).toHaveBeenCalledWith("testuser", { score: "0.2" });
+      expect(redis.hSet).toHaveBeenCalledWith("testuser", {
+        score: "0.2",
+        numComments_for_score: "5",
+      });
       expect(redis.zAdd).toHaveBeenCalledWith(USERS_KEY, { member: "testuser", score: 0.2 });
-      expect(ui.showToast).toHaveBeenCalledWith(
-        "User Score: 0.2 (1 of 5 recent comments removed)"
-      );
+      expect(ui.showToast).toHaveBeenCalledWith({
+        appearance: "neutral",
+        text: "User Score: 0.2 (1 of 5 recent comments removed)",
+      });
     });
   });
 
   describe("generateReport", () => {
     it("shows toast and does not send modmail when there are no tracked users", async () => {
-      const { context, reddit, ui } = createMockContext();
+      const { context, reddit, ui } = createMockContext({ currentUsername: undefined });
 
       await generateReport({} as MenuItemOnPressEvent, context);
 
-      expect(ui.showToast).toHaveBeenCalledWith("No tracked users!");
+      expect(ui.showToast).toHaveBeenCalledWith({
+        appearance: "neutral",
+        text: "No tracked users!",
+      });
       expect(reddit.modMail.createModInboxConversation).not.toHaveBeenCalled();
     });
 
@@ -851,16 +994,13 @@ describe("handlers", () => {
           removeThreshold: 0.8,
           ignoredMods: "AutoModerator",
         },
-        zRangeImpl: async (_key, min, max) => {
-          if (min === -1 && max === -1) return [{ member: "u0", score: -1 }];
-          if (min === 0 && max === 0) return [{ member: "u1", score: 0 }];
-          if (min === 1 && max === 1) return [{ member: "u4", score: 1 }];
-          return [
-            { member: "u2", score: 0.2 },
-            { member: "u3", score: 0.5 },
-          ];
-        },
-        zCardValue: 5,
+        sortedUsers: [
+          { member: "u0", score: -1 },
+          { member: "u1", score: 0 },
+          { member: "u2", score: 0.2 },
+          { member: "u3", score: 0.5 },
+          { member: "u4", score: 1 },
+        ],
       });
 
       await generateReport({} as MenuItemOnPressEvent, context);
@@ -880,7 +1020,10 @@ describe("handlers", () => {
       expect(args.bodyMarkdown).toContain("* Ignored Moderators: AutoModerator");
       expect(args.bodyMarkdown).toContain("https://developers.reddit.com/r/testsub/apps/user-scorer");
       expect(args.bodyMarkdown).toContain("Report requested by u/mod1.");
-      expect(ui.showToast).toHaveBeenCalledWith("Check Modmail for the report!");
+      expect(ui.showToast).toHaveBeenCalledWith({
+        appearance: "success",
+        text: "Check Modmail for the report!",
+      });
     });
 
     it("scales histogram bars proportionally when max bin exceeds HISTOGRAM_MAX_BAR_LENGTH and flags incomplete data", async () => {
@@ -892,18 +1035,15 @@ describe("handlers", () => {
         member: `mid_${i}`,
         score: 0.5,
       }));
+      const all = [...halfBucket, ...manyOnes];
       const { context, reddit } = createMockContext({
         settings: {
           reportComments: false,
           removeComments: false,
           ignoredMods: "",
         },
-        zRangeImpl: async (_key, min, max) => {
-          if (min === 1 && max === 1) return [...manyOnes];
-          if (min === 0.00001) return [...halfBucket];
-          return [];
-        },
-        zCardValue: manyOnes.length + halfBucket.length + 10, // Mismatch -> incomplete
+        sortedUsers: all,
+        zCardOverride: all.length + 10, // Mismatch -> incomplete
       });
 
       await generateReport({} as MenuItemOnPressEvent, context);
@@ -919,32 +1059,55 @@ describe("handlers", () => {
       expect(body).toContain("* Ignored Moderators: None");
     });
 
-    it("renders 'No scored users' in modmail when tracked users only have unassigned or zero scores", async () => {
-      const { context, reddit, ui } = createMockContext({
-        zRangeImpl: async (_key, min, max) => {
-          if (min === -1 && max === -1) return [{ member: "u0", score: -1 }];
-          if (min === 0 && max === 0) return [{ member: "u1", score: 0 }];
-          return [];
+    it("renders appropriate empty-chart messages when users are unscored or all scored users have 0.0", async () => {
+      const { context: ctxUnscored, reddit: redditUnscored } = createMockContext({
+        sortedUsers: [{ member: "u0", score: -1 }],
+      });
+      await generateReport({} as MenuItemOnPressEvent, ctxUnscored);
+      const bodyUnscored = redditUnscored.modMail.createModInboxConversation.mock.calls[0][0]
+        .bodyMarkdown as string;
+      expect(bodyUnscored).toContain("    No scored users\n");
+      expect(bodyUnscored).not.toContain("* Mean Score:");
+
+      const { context: ctxZero, reddit: redditZero } = createMockContext({
+        sortedUsers: [
+          { member: "u0", score: -1 },
+          { member: "u1", score: 0 },
+        ],
+      });
+      await generateReport({} as MenuItemOnPressEvent, ctxZero);
+      const bodyZero = redditZero.modMail.createModInboxConversation.mock.calls[0][0]
+        .bodyMarkdown as string;
+      expect(bodyZero).toContain("    All scored users have a 0.0 score\n");
+      expect(bodyZero).not.toContain("* Mean Score:");
+    });
+
+    it("labels estimated mean when mega-subreddit binary-search fallback is triggered", async () => {
+      // Simulate > 50,000 nonzero users via zCard + O(log N) binary-search zRange mock (no large array allocation)
+      const total = 60_000;
+      const { context, reddit } = createMockContext({
+        zCardOverride: total,
+        zRangeOverride: async (_key, start, stop) => {
+          const scoreAt = (rank: number) => (rank < 5_000 ? -1 : rank < 8_000 ? 0 : 0.5);
+          const out: Array<{ member: string; score: number }> = [];
+          for (let r = start; r <= stop; r++) {
+            out.push({ member: `u_${r}`, score: scoreAt(r) });
+          }
+          return out;
         },
-        zCardValue: 2,
       });
 
       await generateReport({} as MenuItemOnPressEvent, context);
 
       const body = reddit.modMail.createModInboxConversation.mock.calls[0][0].bodyMarkdown as string;
-      expect(body).toContain("* Tracked Users: 2\n");
-      expect(body).toContain("    No scored users\n");
-      expect(body).not.toContain("* Mean Score:");
-      expect(ui.showToast).toHaveBeenCalledWith("Check Modmail for the report!");
+      expect(body).toContain("* Tracked Users: 60,000\n");
+      expect(body).toContain("* Mean Score (estimated): 0.45");
+      expect(body).toContain("* Median Score: 0.5");
     });
 
     it("shows error toast when sending report modmail fails", async () => {
       const { context, reddit, ui } = createMockContext({
-        zRangeImpl: async (_key, min, max) => {
-          if (min === 1 && max === 1) return [{ member: "u1", score: 1 }];
-          return [];
-        },
-        zCardValue: 1,
+        sortedUsers: [{ member: "u1", score: 1 }],
       });
       reddit.modMail.createModInboxConversation.mockRejectedValue(new Error("modmail failed"));
 
@@ -954,7 +1117,10 @@ describe("handlers", () => {
         "[report] Error sending report modmail",
         expect.any(Error)
       );
-      expect(ui.showToast).toHaveBeenCalledWith("Error generating report!");
+      expect(ui.showToast).toHaveBeenCalledWith({
+        appearance: "neutral",
+        text: "Error generating report!",
+      });
     });
   });
 });
