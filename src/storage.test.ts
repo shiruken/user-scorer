@@ -299,6 +299,25 @@ describe("storage", () => {
       expect(histogram.is_complete).toBe(true);
     });
 
+    it("sorts nonzero scores before computing median even if Redis pages return slightly out-of-order scores", async () => {
+      vi.spyOn(console, "info").mockImplementation(() => {});
+      const redis = {
+        zCard: vi.fn().mockResolvedValue(5),
+        zRange: vi.fn().mockResolvedValue([
+          { member: "u1", score: 0.9 },
+          { member: "u2", score: 0.1 },
+          { member: "u3", score: 0.5 },
+          { member: "u4", score: 0.8 },
+          { member: "u5", score: 0.2 },
+        ]),
+      } as unknown as RedisClient;
+
+      const histogram = await getHistogram(redis);
+
+      expect(histogram.mean).toBeCloseTo(0.5);
+      expect(histogram.median).toBe(0.5);
+    });
+
     it("handles fast-path tracked users with no nonzero scores without throwing", async () => {
       vi.spyOn(console, "info").mockImplementation(() => {});
       const { redis } = createRankRedisMock([

@@ -37,12 +37,12 @@ export function createUserData(username: string, id: string): UserData {
 export async function initUserData(data: UserData, redis: RedisClient): Promise<void> {
   // Initialize Redis hash
   await redis.hSet(data.name, {
-    ['id']: data.id,
-    ['name']: data.name,
-    ['comment_ids']: JSON.stringify(data.comment_ids),
-    ['removed_comment_ids']: JSON.stringify(data.removed_comment_ids),
-    ['score']: JSON.stringify(data.score),
-    ['numComments_for_score']: JSON.stringify(data.numComments_for_score),
+    id: data.id,
+    name: data.name,
+    comment_ids: JSON.stringify(data.comment_ids),
+    removed_comment_ids: JSON.stringify(data.removed_comment_ids),
+    score: JSON.stringify(data.score),
+    numComments_for_score: JSON.stringify(data.numComments_for_score),
   });
 
   // Add to sorted set of all users
@@ -111,9 +111,9 @@ export async function getUserData(username: string, redis: RedisClient): Promise
 export async function storeComments(data: UserData, redis: RedisClient) {
   // Update comments and score in user hash
   await redis.hSet(data.name, {
-    ['comment_ids']: JSON.stringify(data.comment_ids),
-    ['score']: JSON.stringify(data.score),
-    ['numComments_for_score']: JSON.stringify(data.numComments_for_score),
+    comment_ids: JSON.stringify(data.comment_ids),
+    score: JSON.stringify(data.score),
+    numComments_for_score: JSON.stringify(data.numComments_for_score),
   });
 
   // Update score in sorted set of all users
@@ -128,9 +128,9 @@ export async function storeComments(data: UserData, redis: RedisClient) {
 export async function storeRemovedComments(data: UserData, redis: RedisClient) {
   // Update removed comments and score in user hash
   await redis.hSet(data.name, {
-    ['removed_comment_ids']: JSON.stringify(data.removed_comment_ids),
-    ['score']: JSON.stringify(data.score),
-    ['numComments_for_score']: JSON.stringify(data.numComments_for_score),
+    removed_comment_ids: JSON.stringify(data.removed_comment_ids),
+    score: JSON.stringify(data.score),
+    numComments_for_score: JSON.stringify(data.numComments_for_score),
   });
 
   // Update score in sorted set of all users
@@ -145,8 +145,8 @@ export async function storeRemovedComments(data: UserData, redis: RedisClient) {
 export async function storeScore(data: UserData, redis: RedisClient) {
   // Update score and settings window in user hash
   await redis.hSet(data.name, {
-    ['score']: JSON.stringify(data.score),
-    ['numComments_for_score']: JSON.stringify(data.numComments_for_score),
+    score: JSON.stringify(data.score),
+    numComments_for_score: JSON.stringify(data.numComments_for_score),
   });
 
   // Update score in sorted set of all users
@@ -170,16 +170,34 @@ function getBinIndex(score: number): number {
 }
 
 /**
- * Compute mean and median of an ascending-sorted array of positive scores
+ * Accumulate sorted-set entries into histogram bins and collect positive scores
  */
-function computeMeanAndMedian(sortedScores: number[]): { mean: number; median: number } {
-  const sum = sortedScores.reduce((a, b) => a + b, 0);
-  const mean = sum / sortedScores.length;
-  const idx = Math.floor(sortedScores.length / 2);
+function accumulateEntries(
+  entries: Array<{ score: number }>,
+  histogram: Histogram,
+  nonzeroScores: number[]
+): void {
+  for (const user of entries) {
+    histogram.bins[getBinIndex(user.score)].count++;
+    if (user.score > 0) {
+      nonzeroScores.push(user.score);
+    }
+  }
+}
+
+/**
+ * Compute mean and median of an array of positive scores (sorts ascending in place
+ * so concurrent Redis updates across paginated batches cannot skew the median)
+ */
+function computeMeanAndMedian(scores: number[]): { mean: number; median: number } {
+  scores.sort((a, b) => a - b);
+  const sum = scores.reduce((a, b) => a + b, 0);
+  const mean = sum / scores.length;
+  const idx = Math.floor(scores.length / 2);
   const median =
-    sortedScores.length % 2 === 1
-      ? sortedScores[idx]
-      : (sortedScores[idx - 1] + sortedScores[idx]) / 2;
+    scores.length % 2 === 1
+      ? scores[idx]
+      : (scores[idx - 1] + scores[idx]) / 2;
   return { mean, median };
 }
 
@@ -275,12 +293,7 @@ export async function getHistogram(redis: RedisClient): Promise<Histogram> {
     // Fast path: fetch all entries in a single rank query
     const allUsers = await redis.zRange(USERS_KEY, 0, total - 1, { by: 'rank' });
     const nonzeroScores: number[] = [];
-    for (const user of allUsers) {
-      histogram.bins[getBinIndex(user.score)].count++;
-      if (user.score > 0) {
-        nonzeroScores.push(user.score);
-      }
-    }
+    accumulateEntries(allUsers, histogram, nonzeroScores);
     nonzeroCount = nonzeroScores.length;
     if (nonzeroScores.length > 0) {
       const stats = computeMeanAndMedian(nonzeroScores);
@@ -332,12 +345,7 @@ export async function getHistogram(redis: RedisClient): Promise<Histogram> {
           batch.map(({ start, stop }) => redis.zRange(USERS_KEY, start, stop, { by: 'rank' }))
         );
         for (const page of pages) {
-          for (const user of page) {
-            histogram.bins[getBinIndex(user.score)].count++;
-            if (user.score > 0) {
-              nonzeroScores.push(user.score);
-            }
-          }
+          accumulateEntries(page, histogram, nonzeroScores);
         }
       }
 
