@@ -1,5 +1,6 @@
 import { RedisClient } from "@devvit/public-api";
 import { MAX_ITEMS, SCORE_PLACEHOLDER, USERS_KEY } from "./constants.js";
+import { logger } from "./logger.js";
 import { Histogram, UserData } from "./types.js";
 
 /**
@@ -27,7 +28,7 @@ export async function initUserData(username: string, id: string, redis: RedisCli
   if (!data) {
     throw new Error(`u/${username}: Failed to initialize Redis storage`);
   }
-  console.log(`u/${username}: Initialized Redis storage`);
+  logger.storage.debug(`u/${username}: Initialized Redis storage`);
   return data;
 }
 
@@ -160,68 +161,103 @@ export async function getHistogram(redis: RedisClient): Promise<Histogram> {
     median: 0,
   };
 
+  const t0 = Date.now();
+
   // Count users with unassigned (x = -1.0) scores
   const users_unassigned = await redis.zRange(USERS_KEY, -1, -1, { by: 'score' });
+  const t1 = Date.now();
   histogram.bins[0].count = users_unassigned.length;
 
   // Count users with x = 0.0 scores
   const users_zero = await redis.zRange(USERS_KEY, 0, 0, { by: 'score' });
+  const t2 = Date.now();
   histogram.bins[1].count = users_zero.length;
 
   // Count users with x = 1.0 scores
   const users_one = await redis.zRange(USERS_KEY, 1, 1, { by: 'score' });
+  const t3 = Date.now();
   histogram.bins[12].count = users_one.length;
 
   // Get all users with 0.0 < x < 1.0 scores and calculate histogram
   // 0.001 and 0.999 are the min and max values possible with 1000 item limit
   const users = await redis.zRange(USERS_KEY, 0.00001, 0.99999, { by: 'score' });
+  const t4 = Date.now();
   for (const user of users) {
     const idx = Math.ceil(user.score / 0.1) + 1;
     histogram.bins[idx].count++;
+  }
+
+  logger.storage.info(
+    `Histogram zRange counts: unassigned=${users_unassigned.length} (${t1 - t0}ms), ` +
+    `zero=${users_zero.length} (${t2 - t1}ms), ` +
+    `one=${users_one.length} (${t3 - t2}ms), ` +
+    `between=${users.length} (${t4 - t3}ms)`
+  );
+
+  const cappedBuckets: string[] = [];
+  if (users_unassigned.length >= 1000) cappedBuckets.push(`unassigned(${users_unassigned.length})`);
+  if (users_zero.length >= 1000) cappedBuckets.push(`zero(${users_zero.length})`);
+  if (users_one.length >= 1000) cappedBuckets.push(`one(${users_one.length})`);
+  if (users.length >= 1000) cappedBuckets.push(`between(${users.length})`);
+  if (cappedBuckets.length > 0) {
+    logger.storage.warn(
+      `Histogram zRange hit >=1000 entries (possible Devvit zRange cap): ${cappedBuckets.join(", ")}`
+    );
   }
 
   histogram.count = histogram.bins.reduce((a, b) => a + b.count, 0);
   histogram.count_scored = histogram.count - histogram.bins[0].count;
 
   if (histogram.count == 0) {
+    logger.storage.info(`No tracked users in ${USERS_KEY} (${Date.now() - t0}ms)`);
     return histogram;
   }
 
   const count = await redis.zCard(USERS_KEY);
+  const t5 = Date.now();
   if (count != histogram.count) {
     histogram.is_complete = false;
-    console.error(`Mismatch between sorted set cardinality (${count}) ` +
-                  `and number of items processed (${histogram.count})`);
+    logger.storage.warn(
+      `Mismatch between sorted set cardinality (${count}) and processed users ` +
+      `(${histogram.count}); missing=${count - histogram.count} (zCard=${t5 - t4}ms)`
+    );
+  } else {
+    logger.storage.info(
+      `Processed all ${histogram.count} tracked users (zCard=${count} in ${t5 - t4}ms)`
+    );
   }
 
   // Calculate bulk statistics
   // Excluding x = 0.0 scores
   // Including x = 1.0 scores
-  users.push(...users_one);
-  histogram.mean = users.reduce((a, b) => a + b.score, 0) / users.length;
+  const nonzeroUsers = [...users, ...users_one];
+  if (nonzeroUsers.length > 0) {
+    histogram.mean = nonzeroUsers.reduce((a, b) => a + b.score, 0) / nonzeroUsers.length;
 
-  const idx = Math.floor(users.length / 2); // Middle index
-  if (users.length % 2) {
-    histogram.median = users[idx].score;
-  } else {
-    histogram.median = (users[idx - 1].score + users[idx].score) / 2;
+    const idx = Math.floor(nonzeroUsers.length / 2); // Middle index
+    if (nonzeroUsers.length % 2) {
+      histogram.median = nonzeroUsers[idx].score;
+    } else {
+      histogram.median = (nonzeroUsers[idx - 1].score + nonzeroUsers[idx].score) / 2;
+    }
   }
 
   // Log summary to console
-  let txt = `\n\n` +
-    `Tracked Users: ${histogram.count}${
+  let txt = `Histogram summary (${Date.now() - t0}ms):\n` +
+    `Tracked Users: ${histogram.count} / ${count}${
       histogram.is_complete ? "" : " (Warning! Failed to process all users)"
     }\n` +
     `Unscored Users: ${histogram.bins[0].count}\n` +
     `Scored Users: ${histogram.count_scored}\n` +
+    `Nonzero Scored Users: ${nonzeroUsers.length}\n` +
     `Mean (Nonzero): ${histogram.mean}\n` +
     `Median (Nonzero): ${histogram.median}\n` +
     `-----------------\n`;
   histogram.bins.slice(1).forEach(bin => {
     txt += `${bin.label}: ${bin.count}\n`;
   });
-  txt += `-----------------\n`;
-  console.log(txt);
+  txt += `-----------------`;
+  logger.storage.info(txt);
 
   return histogram;
 }
@@ -234,7 +270,7 @@ export async function getHistogram(redis: RedisClient): Promise<Histogram> {
 export function trimArray(array: string[]): string[] {
   while (array.length > MAX_ITEMS) {
     const id = array.shift();
-    console.log(`Purged ${id} from tracking`);
+    logger.storage.debug(`Purged ${id} from tracking`);
   }
   return array;
 }

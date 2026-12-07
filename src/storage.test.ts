@@ -31,7 +31,7 @@ describe("storage", () => {
 
   describe("initUserData", () => {
     it("initializes user hash and sorted set entry and returns initialized UserData", async () => {
-      vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.spyOn(console, "debug").mockImplementation(() => {});
       const hSet = vi.fn().mockResolvedValue(6);
       const zAdd = vi.fn().mockResolvedValue(1);
       const hGetAll = vi.fn().mockResolvedValue({
@@ -182,6 +182,7 @@ describe("storage", () => {
 
   describe("getHistogram", () => {
     it("returns empty histogram early without querying zCard when no users are tracked", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => {});
       const zRange = vi.fn().mockResolvedValue([]);
       const zCard = vi.fn();
       const redis = { zRange, zCard } as unknown as RedisClient;
@@ -262,9 +263,9 @@ describe("storage", () => {
       expect(histogram.is_complete).toBe(true);
     });
 
-    it("marks histogram incomplete and logs error when zCard does not match processed count", async () => {
+    it("marks histogram incomplete and logs warning when zCard does not match processed count", async () => {
       vi.spyOn(console, "log").mockImplementation(() => {});
-      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
       const zRange = vi.fn().mockImplementation((_key: string, min: number, max: number) => {
         if (min === 1 && max === 1) return Promise.resolve([{ member: "u1", score: 1 }]);
         return Promise.resolve([]);
@@ -276,26 +277,69 @@ describe("storage", () => {
 
       expect(histogram.count).toBe(1);
       expect(histogram.is_complete).toBe(false);
-      expect(errorSpy).toHaveBeenCalledWith(
-        "Mismatch between sorted set cardinality (5) and number of items processed (1)"
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "[storage] Mismatch between sorted set cardinality (5) and processed users (1); missing=4"
+        )
       );
+    });
+
+    it("logs a cap warning when any zRange bucket returns >= 1000 entries", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const fullBucket = (score: number) =>
+        Array.from({ length: 1000 }, (_, i) => ({ member: `u_${score}_${i}`, score }));
+      const zRange = vi.fn().mockImplementation((_key: string, min: number, max: number) => {
+        if (min === -1 && max === -1) return Promise.resolve(fullBucket(-1));
+        if (min === 0 && max === 0) return Promise.resolve(fullBucket(0));
+        if (min === 1 && max === 1) return Promise.resolve(fullBucket(1));
+        return Promise.resolve(fullBucket(0.5));
+      });
+      const zCard = vi.fn().mockResolvedValue(4000);
+      const redis = { zRange, zCard } as unknown as RedisClient;
+
+      const histogram = await getHistogram(redis);
+
+      expect(histogram.count).toBe(4000);
+      expect(warnSpy).toHaveBeenCalledWith(
+        "[storage] Histogram zRange hit >=1000 entries (possible Devvit zRange cap): unassigned(1000), zero(1000), one(1000), between(1000)"
+      );
+    });
+
+    it("handles tracked users with no nonzero scores without throwing", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      const zRange = vi.fn().mockImplementation((_key: string, min: number, max: number) => {
+        if (min === -1 && max === -1) return Promise.resolve([{ member: "u1", score: -1 }]);
+        if (min === 0 && max === 0) return Promise.resolve([{ member: "u2", score: 0 }]);
+        return Promise.resolve([]);
+      });
+      const zCard = vi.fn().mockResolvedValue(2);
+      const redis = { zRange, zCard } as unknown as RedisClient;
+
+      const histogram = await getHistogram(redis);
+
+      expect(histogram.count).toBe(2);
+      expect(histogram.count_scored).toBe(1);
+      expect(histogram.mean).toBe(0);
+      expect(histogram.median).toBe(0);
+      expect(histogram.is_complete).toBe(true);
     });
   });
 
   describe("trimArray", () => {
     it("leaves arrays with length <= MAX_ITEMS unchanged", () => {
-      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {});
       const exact = Array.from({ length: MAX_ITEMS }, (_, i) => `t1_${i}`);
 
       const result = trimArray([...exact]);
 
       expect(result).toHaveLength(MAX_ITEMS);
       expect(result).toEqual(exact);
-      expect(logSpy).not.toHaveBeenCalled();
+      expect(debugSpy).not.toHaveBeenCalled();
     });
 
     it("removes oldest elements from the front when array exceeds MAX_ITEMS", () => {
-      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {});
       const items = Array.from({ length: MAX_ITEMS + 2 }, (_, i) => `t1_${i}`);
 
       const result = trimArray(items);
@@ -303,8 +347,8 @@ describe("storage", () => {
       expect(result).toHaveLength(MAX_ITEMS);
       expect(result[0]).toBe("t1_2");
       expect(result[result.length - 1]).toBe(`t1_${MAX_ITEMS + 1}`);
-      expect(logSpy).toHaveBeenCalledWith("Purged t1_0 from tracking");
-      expect(logSpy).toHaveBeenCalledWith("Purged t1_1 from tracking");
+      expect(debugSpy).toHaveBeenCalledWith("[debug] [storage] Purged t1_0 from tracking");
+      expect(debugSpy).toHaveBeenCalledWith("[debug] [storage] Purged t1_1 from tracking");
     });
   });
 });
