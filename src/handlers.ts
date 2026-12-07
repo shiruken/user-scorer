@@ -4,6 +4,7 @@ import { DELAY_MODACTION_BY, HISTOGRAM_MAX_BAR_LENGTH, MIN_NUM_COMMENTS } from "
 import { calculateScore } from "./scorer.js";
 import { getAppSettings } from "./settings.js";
 import { getHistogram, getUserData, initUserData, storeComments, storeRemovedComments, storeScore, trimArray } from "./storage.js";
+import { logger } from "./logger.js";
 import { UserData } from "./types.js";
 
 /**
@@ -33,7 +34,7 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
   }
 
   if (data.comment_ids.includes(comment.id)) {
-    console.log(`u/${user.name}: Skipped ${comment.id}, already tracked`);
+    logger.comment.debug(`u/${user.name}: Skipped ${comment.id}, already tracked`);
     return;
   }
 
@@ -47,7 +48,7 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
       // Recalculate score if app settings were changed since last scoring
       if (settings.numComments != data.numComments_for_score) {
         data.score = calculateScore(data, settings.numComments);
-        console.log(`u/${user.name}: Recalculated score on settings change (score=${data.score})`);
+        logger.comment.debug(`u/${user.name}: Recalculated score on settings change (score=${data.score})`);
       }
 
       if (data.score >= Math.min(settings.reportThreshold, settings.removeThreshold)) {
@@ -63,8 +64,8 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
               reason: `Bad User Score (${score_fmt}: ${num_recent_removed}${flag_ignored} ` +
                       `of ${num_recent_comments} recent comments removed)`,
             })
-            .then(() => console.info(`u/${user.name}: Reported ${commentAPI.id} (score=${data!.score})`) )
-            .catch((e) => console.error(`u/${user.name}: Error reporting ${commentAPI.id}`, e));
+            .then(() => logger.comment.info(`u/${user.name}: Reported ${commentAPI.id} (score=${data!.score})`) )
+            .catch((e) => logger.comment.error(`u/${user.name}: Error reporting ${commentAPI.id}`, e));
         }
 
         // Remove
@@ -72,19 +73,21 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
           if (!commentAPI.removed || !commentAPI.spam) {
             await commentAPI
               .remove()
-              .then(() => console.info(`u/${user.name}: Removed ${commentAPI.id} (score=${data!.score})`) )
-              .catch((e) => console.error(`u/${user.name}: Error removing ${commentAPI.id}`, e));
+              .then(() => logger.comment.info(`u/${user.name}: Removed ${commentAPI.id} (score=${data!.score})`) )
+              .catch((e) => logger.comment.error(`u/${user.name}: Error removing ${commentAPI.id}`, e));
           } else {
-            console.log(`u/${user.name}: ${commentAPI.id} is already removed, skipping`);
+            logger.comment.debug(`u/${user.name}: ${commentAPI.id} is already removed, skipping`);
           }
         }
       }
     } else {
-      console.log(`u/${user.name}: Insufficient history to action ${comment.id} ` +
-                  `(comments=${data.comment_ids.length})`);
+      logger.comment.debug(
+        `u/${user.name}: Insufficient history to action ${comment.id} ` +
+        `(comments=${data.comment_ids.length})`
+      );
     }
   } else {
-    console.error('No actions are enabled in app Installation Settings');
+    logger.comment.warn('No actions are enabled in app Installation Settings');
   }
 
   data.comment_ids.push(comment.id); // Track comment
@@ -92,8 +95,10 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
   data.score = calculateScore(data, settings.numComments);
   data.numComments_for_score = settings.numComments;
   await storeComments(data, context.redis);
-  console.info(`u/${user.name}: Added ${comment.id} (comments=${data.comment_ids.length}, ` +
-               `removed=${data.removed_comment_ids.length}${flag_ignored}, score=${data.score})`);
+  logger.comment.info(
+    `u/${user.name}: Added ${comment.id} (comments=${data.comment_ids.length}, ` +
+    `removed=${data.removed_comment_ids.length}${flag_ignored}, score=${data.score})`
+  );
 }
 
 /**
@@ -141,8 +146,10 @@ export async function onModAction(event: ModAction, context: TriggerContext) {
   const ignoredMods = settings.ignoredMods.replace(/(\/?u\/)|\s/g, ""); // Strip out user tags and spaces
   const ignoredModsList = (ignoredMods == "") ? [] : ignoredMods.toLowerCase().split(",");
   if (ignoredModsList.includes(moderator.name.toLowerCase())) {
-    console.log(`u/${user.name}: Skipped ${action} on ${comment.id}, ` +
-                `actions by ${moderator.name} are ignored`);
+    logger.modaction.debug(
+      `u/${user.name}: Skipped ${action} on ${comment.id}, ` +
+      `actions by u/${moderator.name} are ignored`
+    );
     return;
   }
 
@@ -163,18 +170,23 @@ export async function onModAction(event: ModAction, context: TriggerContext) {
           action: action,
           username: user.name,
           comment_id: comment.id,
+          moderator: moderator.name,
         },
       });
-      console.log(`u/${user.name}: Delaying processing of ${action} ` +
-                  `by ${moderator.name} on ${comment.id}`);
+      logger.modaction.debug(
+        `u/${user.name}: Delaying processing of ${action} ` +
+        `by u/${moderator.name} on ${comment.id}`
+      );
     } else {
-      console.error(`u/${user.name}: Skipped ${action} on ${comment.id} ` +
-                    `by ${moderator.name}, user or comment not tracked`);
+      logger.modaction.debug(
+        `u/${user.name}: Skipped ${action} on ${comment.id} ` +
+        `by u/${moderator.name}, user or comment not tracked`
+      );
     }
     return;
   }
 
-  await processModAction(data, action, user.name, comment.id, context);
+  await processModAction(data, action, user.name, comment.id, context, moderator.name);
 }
 
 /**
@@ -184,14 +196,17 @@ export async function onModAction(event: ModAction, context: TriggerContext) {
  * @param username A user name
  * @param comment_id A comment id (t1_*)
  * @param context A TriggerContext object
+ * @param moderatorName Optional username of the moderator who performed the action
  */
 async function processModAction(
   data: UserData | undefined,
   action: string,
   username: string,
   comment_id: string,
-  context: TriggerContext
+  context: TriggerContext,
+  moderatorName?: string
 ) {
+  const byMod = moderatorName ? ` by u/${moderatorName}` : "";
 
   // `data` is only undefined when called by the `delayedModAction` Scheduler job.
   // Try loading the user data again to see if a related CommentSubmit trigger has
@@ -201,19 +216,21 @@ async function processModAction(
   if (!data) {
     data = await getUserData(username, context.redis);
     if (!data) {
-      console.error(`u/${username}: Skipped ${action} on ${comment_id}, ` +
-                    `user not tracked after delayed processing`);
+      logger.scheduler.warn(
+        `u/${username}: Skipped ${action}${byMod} on ${comment_id}, ` +
+        `user not tracked after delayed processing`
+      );
       return;
     }
   }
 
   if (data.comment_ids.length === 0) {
-    console.error(`u/${username}: Skipped ${action} on ${comment_id}, no comments tracked`);
+    logger.modaction.warn(`u/${username}: Skipped ${action}${byMod} on ${comment_id}, no comments tracked`);
     return;
   }
 
   if (!(data.comment_ids.includes(comment_id))) {
-    console.error(`u/${username}: Skipped ${action} on ${comment_id}, missing from tracked comments`);
+    logger.modaction.warn(`u/${username}: Skipped ${action}${byMod} on ${comment_id}, missing from tracked comments`);
     return;
   }
 
@@ -227,10 +244,12 @@ async function processModAction(
       data.score = calculateScore(data, settings.numComments);
       data.numComments_for_score = settings.numComments;
       await storeRemovedComments(data, context.redis);
-      console.info(`u/${username}: ${action} on ${comment_id} (comments=${data.comment_ids.length}, ` +
-                   `removed=${data.removed_comment_ids.length}${flag_ignored}, score=${data.score})`);
+      logger.modaction.info(
+        `u/${username}: ${action}${byMod} on ${comment_id} (comments=${data.comment_ids.length}, ` +
+        `removed=${data.removed_comment_ids.length}${flag_ignored}, score=${data.score})`
+      );
     } else {
-      console.log(`u/${username}: Skipped ${action} on ${comment_id}, already tracked in removed comments`);
+      logger.modaction.debug(`u/${username}: Skipped ${action}${byMod} on ${comment_id}, already tracked in removed comments`);
     }
   }
   
@@ -241,10 +260,12 @@ async function processModAction(
       data.score = calculateScore(data, settings.numComments);
       data.numComments_for_score = settings.numComments;
       await storeRemovedComments(data, context.redis);
-      console.info(`u/${username}: ${action} on ${comment_id} (comments=${data.comment_ids.length}, ` +
-                   `removed=${data.removed_comment_ids.length}${flag_ignored}, score=${data.score})`);
+      logger.modaction.info(
+        `u/${username}: ${action}${byMod} on ${comment_id} (comments=${data.comment_ids.length}, ` +
+        `removed=${data.removed_comment_ids.length}${flag_ignored}, score=${data.score})`
+      );
     } else {
-      console.log(`u/${username}: Skipped ${action} on ${comment_id}, not tracked as removed comment`);
+      logger.modaction.debug(`u/${username}: Skipped ${action}${byMod} on ${comment_id}, not tracked as removed comment`);
     }
   }
 }
@@ -259,13 +280,14 @@ export async function onDelayedModAction(event: ScheduledJobEvent<JSONObject>, c
     throw new Error('Missing `data` in onDelayedModAction');
   }
 
-  const data = event.data as { [key: string]: string };
+  const data = event.data as { [key: string]: string | undefined };
   if (!(data.action && data.username && data.comment_id)) {
     throw new Error('Improper `data` in onDelayedModAction');
   }
 
-  console.log(`u/${data.username}: Beginning delayed processing of ${data.action} on ${data.comment_id}`);
-  await processModAction(undefined, data.action, data.username, data.comment_id, context);
+  const byMod = data.moderator ? ` by u/${data.moderator}` : "";
+  logger.scheduler.debug(`u/${data.username}: Beginning delayed processing of ${data.action}${byMod} on ${data.comment_id}`);
+  await processModAction(undefined, data.action, data.username, data.comment_id, context, data.moderator);
 }
 
 /**
@@ -287,16 +309,18 @@ export async function showUserScore(event: MenuItemOnPressEvent, context: Contex
 
   if (!data || data.comment_ids.length == 0) {
     context.ui.showToast("User Score not yet assigned (No tracked comments)");
-    console.info(`u/${mod!.username} requested u/${username} (No tracked comments)`);
+    logger.app.info(`u/${mod!.username} requested u/${username} (No tracked comments)`);
     return;
   }
 
   if (data.comment_ids.length < MIN_NUM_COMMENTS) {
     context.ui.showToast(`User Score not yet assigned (Only ${data.comment_ids.length} ` +
                          `tracked comment${data.comment_ids.length > 1 ? 's' : ''})`);
-    console.info(`u/${mod!.username} requested u/${username} (Insufficient history, ` +
-                 `only ${data.comment_ids.length} tracked comment` +
-                 `${data.comment_ids.length > 1 ? 's' : ''})`);
+    logger.app.info(
+      `u/${mod!.username} requested u/${username} (Insufficient history, ` +
+      `only ${data.comment_ids.length} tracked comment` +
+      `${data.comment_ids.length > 1 ? 's' : ''})`
+    );
     return;
   }
 
@@ -305,7 +329,7 @@ export async function showUserScore(event: MenuItemOnPressEvent, context: Contex
   if (settings.numComments != data.numComments_for_score) {
     data.score = calculateScore(data, settings.numComments);
     await storeScore(data, context.redis);
-    console.log(`u/${username}: Recalculated score on settings change (score=${data.score})`);
+    logger.app.debug(`u/${username}: Recalculated score on settings change (score=${data.score})`);
   }
 
   const score_fmt = data.score.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 2 });
@@ -318,7 +342,7 @@ export async function showUserScore(event: MenuItemOnPressEvent, context: Contex
     `User Score: ${score_fmt} (${num_recent_removed}${flag_ignored} of ` +
     `${num_recent_comments} recent comments removed${msg_ignored})`
   );
-  console.info(`u/${mod!.username} requested u/${username} (score=${score_fmt})`);
+  logger.app.info(`u/${mod!.username} requested u/${username} (score=${score_fmt})`);
 }
 
 /**
@@ -328,17 +352,18 @@ export async function showUserScore(event: MenuItemOnPressEvent, context: Contex
  * @param context A Context object
  */
 export async function generateReport(_event: MenuItemOnPressEvent, context: Context) {
+  const startTime = Date.now();
   const currentUser = await context.reddit.getCurrentUsername();
-  console.log(`u/${currentUser} requested a report`);
-
   const subreddit = await context.reddit.getCurrentSubreddit();
+  logger.report.info(`u/${currentUser} requested a report for r/${subreddit.name}`);
+
   const settings = await getAppSettings(context.settings);
 
   const histogram = await getHistogram(context.redis);
 
   if (histogram.count == 0) {
     context.ui.showToast("No tracked users!");
-    console.error("No tracked users");
+    logger.report.warn(`No tracked users in r/${subreddit.name}; skipping report`);
     return;
   }
 
@@ -398,11 +423,11 @@ export async function generateReport(_event: MenuItemOnPressEvent, context: Cont
       bodyMarkdown: body,
     })
     .then(() => {
-      console.log("Sent modmail with report");
+      logger.report.info(`Sent report modmail for r/${subreddit.name} (${Date.now() - startTime}ms total)`);
       context.ui.showToast("Check Modmail for the report!");
     })
     .catch((e) => {
-      console.error("Error sending report modmail", e);
+      logger.report.error("Error sending report modmail", e);
       context.ui.showToast("Error generating report!");
     });
 }

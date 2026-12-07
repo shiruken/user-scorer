@@ -147,8 +147,9 @@ function makeModActionEvent(overrides: Partial<ModAction> = {}): ModAction {
 
 describe("handlers", () => {
   beforeEach(() => {
+    vi.spyOn(console, "debug").mockImplementation(() => {});
     vi.spyOn(console, "log").mockImplementation(() => {});
-    vi.spyOn(console, "info").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
   });
 
@@ -237,8 +238,8 @@ describe("handlers", () => {
 
       await onCommentSubmit(makeCommentSubmitEvent(), context);
 
-      expect(console.error).toHaveBeenCalledWith(
-        "No actions are enabled in app Installation Settings"
+      expect(console.warn).toHaveBeenCalledWith(
+        "[comment] No actions are enabled in app Installation Settings"
       );
       expect(reddit.getCommentById).not.toHaveBeenCalled();
       // Comment is still tracked
@@ -408,11 +409,11 @@ describe("handlers", () => {
 
       await expect(onCommentSubmit(makeCommentSubmitEvent(), context)).resolves.toBeUndefined();
       expect(console.error).toHaveBeenCalledWith(
-        "u/testuser: Error reporting t1_new",
+        "[comment] u/testuser: Error reporting t1_new",
         expect.any(Error)
       );
       expect(console.error).toHaveBeenCalledWith(
-        "u/testuser: Error removing t1_new",
+        "[comment] u/testuser: Error removing t1_new",
         expect.any(Error)
       );
       expect(redis.hSet).toHaveBeenCalled();
@@ -517,20 +518,21 @@ describe("handlers", () => {
           action: "removecomment",
           username: "testuser",
           comment_id: "t1_1",
+          moderator: modName,
         });
         expect(lastCall.runAt.getTime()).toBeGreaterThanOrEqual(before + DELAY_MODACTION_BY * 1000);
         expect(lastCall.runAt.getTime()).toBeLessThanOrEqual(after + DELAY_MODACTION_BY * 1000);
       }
     });
 
-    it("logs error without scheduling when user/comment is untracked and mod is a human moderator", async () => {
+    it("logs debug skip without scheduling when user/comment is untracked and mod is a human moderator", async () => {
       const { context, scheduler } = createMockContext();
 
       await onModAction(makeModActionEvent(), context);
 
       expect(scheduler.runJob).not.toHaveBeenCalled();
-      expect(console.error).toHaveBeenCalledWith(
-        "u/testuser: Skipped removecomment on t1_1 by mod1, user or comment not tracked"
+      expect(console.debug).toHaveBeenCalledWith(
+        "[debug] [modaction] u/testuser: Skipped removecomment on t1_1 by u/mod1, user or comment not tracked"
       );
     });
 
@@ -551,8 +553,8 @@ describe("handlers", () => {
       await onModAction(makeModActionEvent({ action: "removecomment", targetComment: { id: "t1_1" } as never }), context);
       expect(JSON.parse(store.testuser.removed_comment_ids)).toEqual(["t1_1"]);
       expect(Number(store.testuser.score)).toBe(0.2);
-      expect(console.info).toHaveBeenCalledWith(
-        "u/testuser: removecomment on t1_1 (comments=5, removed=1*, score=0.2)"
+      expect(console.log).toHaveBeenCalledWith(
+        "[modaction] u/testuser: removecomment by u/mod1 on t1_1 (comments=5, removed=1*, score=0.2)"
       );
 
       await onModAction(makeModActionEvent({ action: "spamcomment", targetComment: { id: "t1_2" } as never }), context);
@@ -633,7 +635,7 @@ describe("handlers", () => {
       ).rejects.toThrow("Improper `data` in onDelayedModAction");
     });
 
-    it("logs error and returns if user is still not tracked, has no comments, or comment is untracked", async () => {
+    it("logs warning and returns if user is still not tracked, has no comments, or comment is untracked", async () => {
       const { context: ctxMissing, redis: redisMissing } = createMockContext();
       await onDelayedModAction(
         {
@@ -643,8 +645,8 @@ describe("handlers", () => {
         ctxMissing
       );
       expect(redisMissing.hSet).not.toHaveBeenCalled();
-      expect(console.error).toHaveBeenCalledWith(
-        "u/ghost: Skipped removecomment on t1_1, user not tracked after delayed processing"
+      expect(console.warn).toHaveBeenCalledWith(
+        "[scheduler] u/ghost: Skipped removecomment on t1_1, user not tracked after delayed processing"
       );
 
       const emptyUser: UserData = {
@@ -666,8 +668,8 @@ describe("handlers", () => {
         ctxEmpty
       );
       expect(redisEmpty.hSet).not.toHaveBeenCalled();
-      expect(console.error).toHaveBeenCalledWith(
-        "u/emptyuser: Skipped removecomment on t1_1, no comments tracked"
+      expect(console.warn).toHaveBeenCalledWith(
+        "[modaction] u/emptyuser: Skipped removecomment on t1_1, no comments tracked"
       );
 
       const otherCommentUser: UserData = {
@@ -681,13 +683,18 @@ describe("handlers", () => {
       await onDelayedModAction(
         {
           name: "delayedModAction",
-          data: { action: "removecomment", username: "otheruser", comment_id: "t1_1" },
+          data: {
+            action: "removecomment",
+            username: "otheruser",
+            comment_id: "t1_1",
+            moderator: "AutoModerator",
+          },
         },
         ctxOther
       );
       expect(redisOther.hSet).not.toHaveBeenCalled();
-      expect(console.error).toHaveBeenCalledWith(
-        "u/otheruser: Skipped removecomment on t1_1, missing from tracked comments"
+      expect(console.warn).toHaveBeenCalledWith(
+        "[modaction] u/otheruser: Skipped removecomment by u/AutoModerator on t1_1, missing from tracked comments"
       );
     });
 
@@ -912,6 +919,25 @@ describe("handlers", () => {
       expect(body).toContain("* Ignored Moderators: None");
     });
 
+    it("renders 'No scored users' in modmail when tracked users only have unassigned or zero scores", async () => {
+      const { context, reddit, ui } = createMockContext({
+        zRangeImpl: async (_key, min, max) => {
+          if (min === -1 && max === -1) return [{ member: "u0", score: -1 }];
+          if (min === 0 && max === 0) return [{ member: "u1", score: 0 }];
+          return [];
+        },
+        zCardValue: 2,
+      });
+
+      await generateReport({} as MenuItemOnPressEvent, context);
+
+      const body = reddit.modMail.createModInboxConversation.mock.calls[0][0].bodyMarkdown as string;
+      expect(body).toContain("* Tracked Users: 2\n");
+      expect(body).toContain("    No scored users\n");
+      expect(body).not.toContain("* Mean Score:");
+      expect(ui.showToast).toHaveBeenCalledWith("Check Modmail for the report!");
+    });
+
     it("shows error toast when sending report modmail fails", async () => {
       const { context, reddit, ui } = createMockContext({
         zRangeImpl: async (_key, min, max) => {
@@ -925,7 +951,7 @@ describe("handlers", () => {
       await generateReport({} as MenuItemOnPressEvent, context);
 
       expect(console.error).toHaveBeenCalledWith(
-        "Error sending report modmail",
+        "[report] Error sending report modmail",
         expect.any(Error)
       );
       expect(ui.showToast).toHaveBeenCalledWith("Error generating report!");
