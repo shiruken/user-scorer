@@ -1,0 +1,15 @@
+{
+  "$schema": "https://developers.reddit.com/schema/config-file.v1.json",
+  "name": "user-scorer",
+  "permissions": {
+    "reddit": true,
+    "redis": true
+  },
+  "blocks": {
+    "entry": "src/main.ts",
+    "triggers": [
+      "onCommentSubmit",
+      "onModAction"
+    ]
+  }
+}
