@@ -11,5 +11,8 @@
       "onCommentSubmit",
       "onModAction"
     ]
+  },
+  "dev": {
+    "subreddit": "user_scorer_dev"
   }
 }
