@@ -1082,29 +1082,6 @@ describe("handlers", () => {
       expect(bodyZero).not.toContain("* Mean Score:");
     });
 
-    it("labels estimated mean when mega-subreddit binary-search fallback is triggered", async () => {
-      // Simulate > 50,000 nonzero users via zCard + O(log N) binary-search zRange mock (no large array allocation)
-      const total = 60_000;
-      const { context, reddit } = createMockContext({
-        zCardOverride: total,
-        zRangeOverride: async (_key, start, stop) => {
-          const scoreAt = (rank: number) => (rank < 5_000 ? -1 : rank < 8_000 ? 0 : 0.5);
-          const out: Array<{ member: string; score: number }> = [];
-          for (let r = start; r <= stop; r++) {
-            out.push({ member: `u_${r}`, score: scoreAt(r) });
-          }
-          return out;
-        },
-      });
-
-      await generateReport({} as MenuItemOnPressEvent, context);
-
-      const body = reddit.modMail.createModInboxConversation.mock.calls[0][0].bodyMarkdown as string;
-      expect(body).toContain("* Tracked Users: 60,000\n");
-      expect(body).toContain("* Mean Score (estimated): 0.45");
-      expect(body).toContain("* Median Score: 0.5");
-    });
-
     it("shows error toast when sending report modmail fails", async () => {
       const { context, reddit, ui } = createMockContext({
         sortedUsers: [{ member: "u1", score: 1 }],

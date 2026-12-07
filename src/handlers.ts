@@ -472,8 +472,6 @@ export async function generateReport(_event: MenuItemOnPressEvent, context: Cont
       ? "    No scored users\n"
       : "    All scored users have a 0.0 score\n";
 
-  const meanLabel = histogram.is_mean_estimated ? "Mean Score (estimated)" : "Mean Score";
-
   const body =
     `**Overview**\n\n` +
     `* Tracked Users: ${histogram.count.toLocaleString("en-US")}${
@@ -486,7 +484,7 @@ export async function generateReport(_event: MenuItemOnPressEvent, context: Cont
       chart === ""
         ? emptyChartText
         : `${chart}\n` +
-          `* ${meanLabel}: ${formatScore(histogram.mean, 3)}\n` +
+          `* Mean Score: ${formatScore(histogram.mean, 3)}\n` +
           `* Median Score: ${formatScore(histogram.median, 3)}\n\n`
     }\n` +
     `**Settings** ([Edit](https://developers.reddit.com/r/${subreddit.name}/apps/user-scorer))\n\n` +

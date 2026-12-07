@@ -51,8 +51,6 @@ export type Histogram = {
   }[],
   /** Flag indicating whether the full data was processed */
   is_complete: boolean,
-  /** Flag indicating whether mean was estimated from bin midpoints (mega-subreddit fallback) */
-  is_mean_estimated?: boolean,
   /** Mean value of scored users */
   mean: number,
   /** Median value of scored users */

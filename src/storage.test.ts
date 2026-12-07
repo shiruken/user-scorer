@@ -319,7 +319,6 @@ describe("storage", () => {
       // Nonzero: 1000*0.2 + 500*0.8 + 100*1.0 = 700 / 1600 = 0.4375; median at ranks 799 & 800 -> 0.2
       expect(histogram.mean).toBeCloseTo(0.4375);
       expect(histogram.median).toBeCloseTo(0.2);
-      expect(histogram.is_mean_estimated).toBeUndefined();
     });
 
     it("handles >1000 tracked users when all users are unscored or zero", async () => {
@@ -384,64 +383,6 @@ describe("storage", () => {
 
       expect(histogram.count).toBe(total);
       expect(histogram.mean).toBe(0);
-      expect(histogram.median).toBe(0);
-    });
-
-    it("uses parallel binary-search fallback when nonzero count exceeds maxPaginateNonzero (even and odd)", async () => {
-      vi.spyOn(console, "info").mockImplementation(() => {});
-      const baseEntries = [
-        ...Array.from({ length: 600 }, (_, i) => ({ member: `un_${i}`, score: -1 })),
-        ...Array.from({ length: 500 }, (_, i) => ({ member: `z_${i}`, score: 0 })),
-        ...Array.from({ length: 10 }, (_, i) => ({ member: `b1_${i}`, score: 0.05 })),
-        ...Array.from({ length: 20 }, (_, i) => ({ member: `b5_${i}`, score: 0.45 })),
-        ...Array.from({ length: 10 }, (_, i) => ({ member: `b11_${i}`, score: 0.95 })),
-        ...Array.from({ length: 10 }, (_, i) => ({ member: `one_${i}`, score: 1.0 })),
-      ];
-      // Even nonzero count = 50, force fallback with maxPaginateNonzero = 20
-      const { redis: evenRedis } = createRankRedisMock(baseEntries);
-      const evenHist = await getHistogram(evenRedis, 20);
-
-      expect(evenHist.count).toBe(1150);
-      expect(evenHist.count_scored).toBe(550);
-      expect(evenHist.bins[0].count).toBe(600);
-      expect(evenHist.bins[1].count).toBe(500);
-      expect(evenHist.bins[2].count).toBe(10); // 0.0 < x <= 0.1
-      expect(evenHist.bins[6].count).toBe(20); // 0.4 < x <= 0.5
-      expect(evenHist.bins[11].count).toBe(10); // 0.9 < x < 1.0
-      expect(evenHist.bins[12].count).toBe(10); // x = 1.0
-      expect(evenHist.is_mean_estimated).toBe(true);
-      // Estimated mean: (10*0.05 + 20*0.45 + 10*0.95 + 10*1.0) / 50 = 29 / 50 = 0.58
-      expect(evenHist.mean).toBeCloseTo(0.58);
-      // Exact median of 50 items (indices 24, 25) -> both 0.45
-      expect(evenHist.median).toBeCloseTo(0.45);
-
-      // Odd nonzero count = 51
-      const { redis: oddRedis } = createRankRedisMock([
-        ...baseEntries,
-        { member: "one_extra", score: 1.0 },
-      ]);
-      const oddHist = await getHistogram(oddRedis, 20);
-      expect(oddHist.count).toBe(1151);
-      expect(oddHist.bins[12].count).toBe(11);
-      expect(oddHist.median).toBeCloseTo(0.45);
-      expect(oddHist.is_mean_estimated).toBe(true);
-    });
-
-    it("handles empty median slice or zero bin counts cleanly in binary-search fallback", async () => {
-      vi.spyOn(console, "info").mockImplementation(() => {});
-      const total = HISTOGRAM_PAGE_SIZE + 100;
-      const redis = {
-        zCard: vi.fn().mockResolvedValue(total),
-        zRange: vi.fn().mockImplementation(async (_key: string, start: number, stop: number) => {
-          // During initial search, pretend all elements > 0; during fallback, return empty
-          if (start === stop) {
-            return start === Math.floor(total / 2) ? [{ member: "u", score: 0.5 }] : [];
-          }
-          return [];
-        }),
-      } as unknown as RedisClient;
-
-      const histogram = await getHistogram(redis, 10);
       expect(histogram.median).toBe(0);
     });
   });
