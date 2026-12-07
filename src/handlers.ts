@@ -3,7 +3,7 @@ import { CommentSubmit, ModAction } from "@devvit/protos";
 import { DELAY_MODACTION_BY, HISTOGRAM_MAX_BAR_LENGTH, MIN_NUM_COMMENTS } from "./constants.js";
 import { calculateScore, formatScore } from "./scorer.js";
 import { getAppSettings, parseIgnoredMods } from "./settings.js";
-import { getHistogram, getUserData, initUserData, storeComments, storeRemovedComments, storeScore, trimArray } from "./storage.js";
+import { createUserData, getHistogram, getUserData, initUserData, storeComments, storeRemovedComments, storeScore, trimArray } from "./storage.js";
 import { logger } from "./logger.js";
 import { UserData } from "./types.js";
 
@@ -95,8 +95,9 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
   }
 
   let data = await getUserData(user.name, context.redis);
+  const isNewUser = !data;
   if (!data) {
-    data = await initUserData(user.name, user.id, context.redis);
+    data = createUserData(user.name, user.id);
   }
 
   if (data.comment_ids.includes(comment.id)) {
@@ -181,7 +182,11 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
   data.comment_ids = trimArray(data.comment_ids);
   data.score = calculateScore(data, settings.numComments);
   data.numComments_for_score = settings.numComments;
-  await storeComments(data, context.redis);
+  if (isNewUser) {
+    await initUserData(data, context.redis);
+  } else {
+    await storeComments(data, context.redis);
+  }
   logger.comment.info(
     `u/${user.name}: Added ${comment.id} (comments=${data.comment_ids.length}, ` +
     `removed=${data.removed_comment_ids.length}${flag_ignored}, score=${data.score})`

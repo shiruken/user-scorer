@@ -195,18 +195,24 @@ describe("handlers", () => {
       expect(redis.hSet).not.toHaveBeenCalled();
     });
 
-    it("initializes new user, skips actioning for insufficient history, and stores comment", async () => {
+    it("initializes new user in a single hash write, skips actioning for insufficient history, and stores comment", async () => {
       const { context, redis, reddit } = createMockContext();
 
       await onCommentSubmit(makeCommentSubmitEvent(), context);
 
       expect(reddit.getCommentById).not.toHaveBeenCalled();
+      expect(redis.hGetAll).toHaveBeenCalledTimes(1);
+      expect(redis.hSet).toHaveBeenCalledTimes(1);
       expect(redis.hSet).toHaveBeenCalledWith("testuser", {
+        id: "t2_user1",
+        name: "testuser",
         comment_ids: '["t1_new"]',
+        removed_comment_ids: "[]",
         score: `${SCORE_PLACEHOLDER}`,
         numComments_for_score: "10",
       });
-      expect(redis.zAdd).toHaveBeenLastCalledWith(USERS_KEY, {
+      expect(redis.zAdd).toHaveBeenCalledTimes(1);
+      expect(redis.zAdd).toHaveBeenCalledWith(USERS_KEY, {
         member: "testuser",
         score: SCORE_PLACEHOLDER,
       });

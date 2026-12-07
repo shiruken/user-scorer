@@ -12,32 +12,58 @@ export const HISTOGRAM_PARALLEL_PAGES = 5;
 const POSITIVE_BIN_UPPER_BOUNDS = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
 
 /**
- * Initializes Redis storage for user
+ * Creates an empty in-memory {@link UserData} object for a new user
  * @param username A Reddit username
  * @param id A Reddit user thing ID (t2_*)
- * @param redis A RedisClient object
- * @returns A Promise that resolves to a {@link UserData} object
+ * @returns An initialized {@link UserData} object
  */
-export async function initUserData(username: string, id: string, redis: RedisClient): Promise<UserData> {
+export function createUserData(username: string, id: string): UserData {
+  return {
+    id,
+    name: username,
+    comment_ids: [],
+    removed_comment_ids: [],
+    score: SCORE_PLACEHOLDER,
+    numComments_for_score: 0,
+  };
+}
+
+/**
+ * Initializes Redis storage for a new user with their initial data
+ * @param data A {@link UserData} object
+ * @param redis A RedisClient object
+ */
+export async function initUserData(data: UserData, redis: RedisClient): Promise<void> {
   // Initialize Redis hash
-  await redis.hSet(username, {
-    ['id']: id,
-    ['name']: username,
-    ['comment_ids']: "[]",
-    ['removed_comment_ids']: "[]",
-    ['score']: `${SCORE_PLACEHOLDER}`,
-    ['numComments_for_score']: "0",
+  await redis.hSet(data.name, {
+    ['id']: data.id,
+    ['name']: data.name,
+    ['comment_ids']: JSON.stringify(data.comment_ids),
+    ['removed_comment_ids']: JSON.stringify(data.removed_comment_ids),
+    ['score']: JSON.stringify(data.score),
+    ['numComments_for_score']: JSON.stringify(data.numComments_for_score),
   });
 
   // Add to sorted set of all users
-  await redis.zAdd(USERS_KEY, { member: username, score: SCORE_PLACEHOLDER });
+  await redis.zAdd(USERS_KEY, { member: data.name, score: data.score });
+  logger.storage.debug(`u/${data.name}: Initialized Redis storage`);
+}
 
-  const data = await getUserData(username, redis);
-  if (!data) {
-    throw new Error(`u/${username}: Failed to initialize Redis storage`);
+function parseCommentIds(raw: string | undefined, field: string, username: string): string[] {
+  if (!raw) {
+    return [];
   }
-  logger.storage.debug(`u/${username}: Initialized Redis storage`);
-  return data;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed;
+    }
+    logger.storage.warn(`u/${username}: Expected array for ${field} in Redis`);
+    return [];
+  } catch (e) {
+    logger.storage.warn(`u/${username}: Failed to parse ${field} from Redis`, e);
+    return [];
+  }
 }
 
 /**
@@ -62,13 +88,15 @@ export async function getUserData(username: string, redis: RedisClient): Promise
   // `removed_comment_ids` without writing the whole UserData object.
   // This necessitates use of a Redis hash and this somewhat kludge
   // parsing of its contents back into a UserData object.
+  const parsedScore = hash.score !== undefined ? Number(hash.score) : Number.NaN;
+  const parsedNumComments = hash.numComments_for_score !== undefined ? Number(hash.numComments_for_score) : Number.NaN;
   const data: UserData = {
-    id: hash.id,
-    name: hash.name,
-    comment_ids: JSON.parse(hash.comment_ids),
-    removed_comment_ids: JSON.parse(hash.removed_comment_ids),
-    score: Number(hash.score),
-    numComments_for_score: Number(hash.numComments_for_score),
+    id: hash.id ?? "",
+    name: hash.name ?? username,
+    comment_ids: parseCommentIds(hash.comment_ids, "comment_ids", username),
+    removed_comment_ids: parseCommentIds(hash.removed_comment_ids, "removed_comment_ids", username),
+    score: Number.isNaN(parsedScore) ? SCORE_PLACEHOLDER : parsedScore,
+    numComments_for_score: Number.isNaN(parsedNumComments) ? 0 : parsedNumComments,
   };
 
   return data;

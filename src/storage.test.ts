@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MAX_ITEMS, SCORE_PLACEHOLDER, USERS_KEY } from "./constants.js";
 import {
+  createUserData,
   getHistogram,
   getUserData,
   HISTOGRAM_PAGE_SIZE,
@@ -47,37 +48,9 @@ describe("storage", () => {
     vi.restoreAllMocks();
   });
 
-  describe("initUserData", () => {
-    it("initializes user hash and sorted set entry and returns initialized UserData", async () => {
-      vi.spyOn(console, "debug").mockImplementation(() => {});
-      const hSet = vi.fn().mockResolvedValue(6);
-      const zAdd = vi.fn().mockResolvedValue(1);
-      const hGetAll = vi.fn().mockResolvedValue({
-        id: "t2_abc",
-        name: "alice",
-        comment_ids: "[]",
-        removed_comment_ids: "[]",
-        score: `${SCORE_PLACEHOLDER}`,
-        numComments_for_score: "0",
-      });
-      const redis = { hSet, zAdd, hGetAll } as unknown as RedisClient;
-
-      const result = await initUserData("alice", "t2_abc", redis);
-
-      expect(hSet).toHaveBeenCalledWith("alice", {
-        id: "t2_abc",
-        name: "alice",
-        comment_ids: "[]",
-        removed_comment_ids: "[]",
-        score: `${SCORE_PLACEHOLDER}`,
-        numComments_for_score: "0",
-      });
-      expect(zAdd).toHaveBeenCalledWith(USERS_KEY, {
-        member: "alice",
-        score: SCORE_PLACEHOLDER,
-      });
-      expect(hGetAll).toHaveBeenCalledWith("alice");
-      expect(result).toEqual({
+  describe("createUserData", () => {
+    it("creates an empty in-memory UserData object with placeholder score", () => {
+      expect(createUserData("alice", "t2_abc")).toEqual({
         id: "t2_abc",
         name: "alice",
         comment_ids: [],
@@ -86,16 +59,39 @@ describe("storage", () => {
         numComments_for_score: 0,
       });
     });
+  });
 
-    it("throws when Redis fails to return initialized user hash", async () => {
+  describe("initUserData", () => {
+    it("writes full initial user hash and sorted set entry without redundant read-back", async () => {
+      vi.spyOn(console, "debug").mockImplementation(() => {});
       const hSet = vi.fn().mockResolvedValue(6);
       const zAdd = vi.fn().mockResolvedValue(1);
-      const hGetAll = vi.fn().mockResolvedValue({});
+      const hGetAll = vi.fn();
       const redis = { hSet, zAdd, hGetAll } as unknown as RedisClient;
+      const data: UserData = {
+        id: "t2_abc",
+        name: "alice",
+        comment_ids: ["t1_first"],
+        removed_comment_ids: [],
+        score: SCORE_PLACEHOLDER,
+        numComments_for_score: 10,
+      };
 
-      await expect(initUserData("alice", "t2_abc", redis)).rejects.toThrow(
-        "u/alice: Failed to initialize Redis storage"
-      );
+      await initUserData(data, redis);
+
+      expect(hSet).toHaveBeenCalledWith("alice", {
+        id: "t2_abc",
+        name: "alice",
+        comment_ids: '["t1_first"]',
+        removed_comment_ids: "[]",
+        score: `${SCORE_PLACEHOLDER}`,
+        numComments_for_score: "10",
+      });
+      expect(zAdd).toHaveBeenCalledWith(USERS_KEY, {
+        member: "alice",
+        score: SCORE_PLACEHOLDER,
+      });
+      expect(hGetAll).not.toHaveBeenCalled();
     });
   });
 
@@ -133,6 +129,47 @@ describe("storage", () => {
         removed_comment_ids: ["t1_2"],
         score: 0.5,
         numComments_for_score: 10,
+      });
+    });
+
+    it("falls back safely when Redis hash has missing, non-array, or malformed fields", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const hGetAll = vi.fn().mockResolvedValue({
+        comment_ids: '{"not":"an-array"}',
+        removed_comment_ids: "{bad json",
+        score: "not-a-number",
+      });
+      const redis = { hGetAll } as unknown as RedisClient;
+
+      const result = await getUserData("corruptuser", redis);
+
+      expect(result).toEqual({
+        id: "",
+        name: "corruptuser",
+        comment_ids: [],
+        removed_comment_ids: [],
+        score: SCORE_PLACEHOLDER,
+        numComments_for_score: 0,
+      });
+      expect(warnSpy).toHaveBeenCalledWith(
+        "[storage] u/corruptuser: Expected array for comment_ids in Redis"
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        "[storage] u/corruptuser: Failed to parse removed_comment_ids from Redis",
+        expect.any(SyntaxError)
+      );
+
+      // Missing comment_ids / removed_comment_ids and missing score
+      const hGetAllMinimal = vi.fn().mockResolvedValue({ id: "t2_min" });
+      expect(
+        await getUserData("minuser", { hGetAll: hGetAllMinimal } as unknown as RedisClient)
+      ).toEqual({
+        id: "t2_min",
+        name: "minuser",
+        comment_ids: [],
+        removed_comment_ids: [],
+        score: SCORE_PLACEHOLDER,
+        numComments_for_score: 0,
       });
     });
   });
