@@ -170,16 +170,20 @@ describe("handlers", () => {
   });
 
   describe("onCommentSubmit", () => {
-    it("throws when comment or author is missing", async () => {
-      const { context } = createMockContext();
+    it("warns and skips when comment or author is missing", async () => {
+      const { context, redis } = createMockContext();
 
-      await expect(
-        onCommentSubmit(makeCommentSubmitEvent({ comment: undefined }), context)
-      ).rejects.toThrow("Missing `comment` in onCommentSubmit");
+      await onCommentSubmit(makeCommentSubmitEvent({ comment: undefined }), context);
+      expect(console.warn).toHaveBeenCalledWith(
+        "[comment] Missing comment in CommentSubmit event; skipping"
+      );
 
-      await expect(
-        onCommentSubmit(makeCommentSubmitEvent({ author: undefined }), context)
-      ).rejects.toThrow("Missing `user` in onCommentSubmit");
+      await onCommentSubmit(makeCommentSubmitEvent({ author: undefined }), context);
+      expect(console.warn).toHaveBeenCalledWith(
+        "[comment] Missing author in CommentSubmit event on t1_new; skipping"
+      );
+
+      expect(redis.hGetAll).not.toHaveBeenCalled();
     });
 
     it("ignores comments from AutoModerator, ModTeam, [deleted], and the app account", async () => {
