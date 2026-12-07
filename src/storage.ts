@@ -3,6 +3,18 @@ import { MAX_ITEMS, SCORE_PLACEHOLDER, USERS_KEY } from "./constants.js";
 import { logger } from "./logger.js";
 import { Histogram, UserData } from "./types.js";
 
+/** Maximum number of sorted-set entries fetched per `zRange(..., { by: 'rank' })` call */
+export const HISTOGRAM_PAGE_SIZE = 1000;
+
+/** Number of `zRange` pages fetched concurrently per batch */
+export const HISTOGRAM_PARALLEL_PAGES = 5;
+
+/** Maximum nonzero-score users to paginate directly before falling back to binary-searched bins */
+export const HISTOGRAM_MAX_PAGINATE_NONZERO = 50_000;
+
+const POSITIVE_BIN_UPPER_BOUNDS = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
+const POSITIVE_BIN_MIDPOINTS = [0.05, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.95, 1.0];
+
 /**
  * Initializes Redis storage for user
  * @param username A Reddit username
@@ -39,7 +51,7 @@ export async function initUserData(username: string, id: string, redis: RedisCli
  * @returns A Promise that resolves to a {@link UserData} object if the user exists
  */
 export async function getUserData(username: string, redis: RedisClient): Promise<UserData | undefined> {
-  let hash = await redis.hGetAll(username);
+  const hash = await redis.hGetAll(username);
 
   // hgetall is currently returning an empty object instead 
   // of `undefined` when the key does not exist
@@ -106,13 +118,72 @@ export async function storeRemovedComments(data: UserData, redis: RedisClient) {
  * @param redis A RedisClient object
  */
 export async function storeScore(data: UserData, redis: RedisClient) {
-  // Update score in user hash
+  // Update score and settings window in user hash
   await redis.hSet(data.name, {
     ['score']: JSON.stringify(data.score),
+    ['numComments_for_score']: JSON.stringify(data.numComments_for_score),
   });
 
   // Update score in sorted set of all users
   await redis.zAdd(USERS_KEY, { member: data.name, score: data.score });
+}
+
+/**
+ * Map a user score to its histogram bin index (0..12)
+ * without floating-point division drift.
+ */
+function getBinIndex(score: number): number {
+  if (score < 0) return 0;
+  if (score === 0) return 1;
+  if (score >= 1) return 12;
+  for (let i = 0; i < POSITIVE_BIN_UPPER_BOUNDS.length; i++) {
+    if (score <= POSITIVE_BIN_UPPER_BOUNDS[i]) {
+      return i + 2;
+    }
+  }
+  return 11;
+}
+
+/**
+ * Compute mean and median of an ascending-sorted array of positive scores
+ */
+function computeMeanAndMedian(sortedScores: number[]): { mean: number; median: number } {
+  const sum = sortedScores.reduce((a, b) => a + b, 0);
+  const mean = sum / sortedScores.length;
+  const idx = Math.floor(sortedScores.length / 2);
+  const median =
+    sortedScores.length % 2 === 1
+      ? sortedScores[idx]
+      : (sortedScores[idx - 1] + sortedScores[idx]) / 2;
+  return { mean, median };
+}
+
+/**
+ * Binary search the smallest rank in `[low, high)` whose score satisfies `predicate`.
+ * Returns `high` if no element in `[low, high)` satisfies `predicate`.
+ */
+async function findFirstRank(
+  redis: RedisClient,
+  low: number,
+  high: number,
+  predicate: (score: number) => boolean
+): Promise<number> {
+  let lo = low;
+  let hi = high;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const items = await redis.zRange(USERS_KEY, mid, mid, { by: 'rank' });
+    if (items.length === 0) {
+      hi = mid;
+      continue;
+    }
+    if (predicate(items[0].score)) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return lo;
 }
 
 /**
@@ -134,10 +205,17 @@ export async function storeScore(data: UserData, redis: RedisClient) {
  *     0.9 < x < 1.0 (Exclude 1.0)
  *           x = 1.0
  * 
+ * Uses rank-based `zRange` queries (with binary search over `-1.0` and `0.0` blocks
+ * for large subreddits) to avoid Devvit's 1,000-entry cap on score-based `zRange`.
+ * 
  * @param redis A RedisClient object
+ * @param maxPaginateNonzero Max nonzero-score users to paginate directly before using binary-searched bins
  * @returns A Promise that resolves to a {@link Histogram} object
  */
-export async function getHistogram(redis: RedisClient): Promise<Histogram> {
+export async function getHistogram(
+  redis: RedisClient,
+  maxPaginateNonzero: number = HISTOGRAM_MAX_PAGINATE_NONZERO
+): Promise<Histogram> {
   const histogram: Histogram = {
     count: 0,
     count_scored: 0,
@@ -162,95 +240,160 @@ export async function getHistogram(redis: RedisClient): Promise<Histogram> {
   };
 
   const t0 = Date.now();
+  const total = await redis.zCard(USERS_KEY);
+  const tCard = Date.now();
 
-  // Count users with unassigned (x = -1.0) scores
-  const users_unassigned = await redis.zRange(USERS_KEY, -1, -1, { by: 'score' });
-  const t1 = Date.now();
-  histogram.bins[0].count = users_unassigned.length;
-
-  // Count users with x = 0.0 scores
-  const users_zero = await redis.zRange(USERS_KEY, 0, 0, { by: 'score' });
-  const t2 = Date.now();
-  histogram.bins[1].count = users_zero.length;
-
-  // Count users with x = 1.0 scores
-  const users_one = await redis.zRange(USERS_KEY, 1, 1, { by: 'score' });
-  const t3 = Date.now();
-  histogram.bins[12].count = users_one.length;
-
-  // Get all users with 0.0 < x < 1.0 scores and calculate histogram
-  // 0.001 and 0.999 are the min and max values possible with 1000 item limit
-  const users = await redis.zRange(USERS_KEY, 0.00001, 0.99999, { by: 'score' });
-  const t4 = Date.now();
-  for (const user of users) {
-    const idx = Math.ceil(user.score / 0.1) + 1;
-    histogram.bins[idx].count++;
-  }
-
-  logger.storage.info(
-    `Histogram zRange counts: unassigned=${users_unassigned.length} (${t1 - t0}ms), ` +
-    `zero=${users_zero.length} (${t2 - t1}ms), ` +
-    `one=${users_one.length} (${t3 - t2}ms), ` +
-    `between=${users.length} (${t4 - t3}ms)`
-  );
-
-  const cappedBuckets: string[] = [];
-  if (users_unassigned.length >= 1000) cappedBuckets.push(`unassigned(${users_unassigned.length})`);
-  if (users_zero.length >= 1000) cappedBuckets.push(`zero(${users_zero.length})`);
-  if (users_one.length >= 1000) cappedBuckets.push(`one(${users_one.length})`);
-  if (users.length >= 1000) cappedBuckets.push(`between(${users.length})`);
-  if (cappedBuckets.length > 0) {
-    logger.storage.warn(
-      `Histogram zRange hit >=1000 entries (possible Devvit zRange cap): ${cappedBuckets.join(", ")}`
-    );
-  }
-
-  histogram.count = histogram.bins.reduce((a, b) => a + b.count, 0);
-  histogram.count_scored = histogram.count - histogram.bins[0].count;
-
-  if (histogram.count == 0) {
-    logger.storage.info(`No tracked users in ${USERS_KEY} (${Date.now() - t0}ms)`);
+  if (total === 0) {
+    logger.storage.info(`No tracked users in ${USERS_KEY} (${tCard - t0}ms)`);
     return histogram;
   }
 
-  const count = await redis.zCard(USERS_KEY);
-  const t5 = Date.now();
-  if (count != histogram.count) {
-    histogram.is_complete = false;
-    logger.storage.warn(
-      `Mismatch between sorted set cardinality (${count}) and processed users ` +
-      `(${histogram.count}); missing=${count - histogram.count} (zCard=${t5 - t4}ms)`
-    );
-  } else {
-    logger.storage.info(
-      `Processed all ${histogram.count} tracked users (zCard=${count} in ${t5 - t4}ms)`
-    );
-  }
+  let nonzeroCount = 0;
 
-  // Calculate bulk statistics
-  // Excluding x = 0.0 scores
-  // Including x = 1.0 scores
-  const nonzeroUsers = [...users, ...users_one];
-  if (nonzeroUsers.length > 0) {
-    histogram.mean = nonzeroUsers.reduce((a, b) => a + b.score, 0) / nonzeroUsers.length;
-
-    const idx = Math.floor(nonzeroUsers.length / 2); // Middle index
-    if (nonzeroUsers.length % 2) {
-      histogram.median = nonzeroUsers[idx].score;
+  if (total <= HISTOGRAM_PAGE_SIZE) {
+    // Fast path: fetch all entries in a single rank query
+    const allUsers = await redis.zRange(USERS_KEY, 0, total - 1, { by: 'rank' });
+    const nonzeroScores: number[] = [];
+    for (const user of allUsers) {
+      histogram.bins[getBinIndex(user.score)].count++;
+      if (user.score > 0) {
+        nonzeroScores.push(user.score);
+      }
+    }
+    nonzeroCount = nonzeroScores.length;
+    if (nonzeroScores.length > 0) {
+      const stats = computeMeanAndMedian(nonzeroScores);
+      histogram.mean = stats.mean;
+      histogram.median = stats.median;
+    }
+    histogram.count = allUsers.length;
+    histogram.count_scored = histogram.count - histogram.bins[0].count;
+    if (histogram.count !== total) {
+      histogram.is_complete = false;
+      logger.storage.warn(
+        `Mismatch between sorted set cardinality (${total}) and processed users (${histogram.count})`
+      );
     } else {
-      histogram.median = (nonzeroUsers[idx - 1].score + nonzeroUsers[idx].score) / 2;
+      logger.storage.info(
+        `Histogram fast path: processed ${histogram.count} users in ${Date.now() - t0}ms (zCard=${tCard - t0}ms)`
+      );
+    }
+  } else {
+    // Large subreddit path: binary search past unassigned (-1.0) and zero (0.0) blocks
+    const firstScoredRank = await findFirstRank(redis, 0, total, (s) => s >= 0);
+    const firstPositiveRank = await findFirstRank(redis, firstScoredRank, total, (s) => s > 0);
+    const tSearch = Date.now();
+
+    histogram.bins[0].count = firstScoredRank;
+    histogram.bins[1].count = firstPositiveRank - firstScoredRank;
+    const expectedNonzero = total - firstPositiveRank;
+
+    if (expectedNonzero === 0) {
+      histogram.count = total;
+      histogram.count_scored = histogram.bins[1].count;
+      logger.storage.info(
+        `Histogram rank search: ${total} users (unscored=${histogram.bins[0].count}, zero=${histogram.bins[1].count}, nonzero=0) in ${tSearch - t0}ms`
+      );
+    } else if (expectedNonzero <= maxPaginateNonzero) {
+      // Paginate nonzero users in parallel batches of rank chunks
+      const pageRanges: Array<{ start: number; stop: number }> = [];
+      for (let start = firstPositiveRank; start < total; start += HISTOGRAM_PAGE_SIZE) {
+        pageRanges.push({
+          start,
+          stop: Math.min(start + HISTOGRAM_PAGE_SIZE - 1, total - 1),
+        });
+      }
+
+      const nonzeroScores: number[] = [];
+      for (let i = 0; i < pageRanges.length; i += HISTOGRAM_PARALLEL_PAGES) {
+        const batch = pageRanges.slice(i, i + HISTOGRAM_PARALLEL_PAGES);
+        const pages = await Promise.all(
+          batch.map(({ start, stop }) => redis.zRange(USERS_KEY, start, stop, { by: 'rank' }))
+        );
+        for (const page of pages) {
+          for (const user of page) {
+            histogram.bins[getBinIndex(user.score)].count++;
+            if (user.score > 0) {
+              nonzeroScores.push(user.score);
+            }
+          }
+        }
+      }
+
+      nonzeroCount = nonzeroScores.length;
+      if (nonzeroScores.length > 0) {
+        const stats = computeMeanAndMedian(nonzeroScores);
+        histogram.mean = stats.mean;
+        histogram.median = stats.median;
+      }
+
+      histogram.count = histogram.bins.reduce((a, b) => a + b.count, 0);
+      histogram.count_scored = histogram.count - histogram.bins[0].count;
+      if (histogram.count !== total) {
+        histogram.is_complete = false;
+        logger.storage.warn(
+          `Mismatch between sorted set cardinality (${total}) and processed users ` +
+          `(${histogram.count}); missing=${total - histogram.count}`
+        );
+      } else {
+        logger.storage.info(
+          `Histogram rank pagination: ${histogram.count} users (unscored=${histogram.bins[0].count}, ` +
+          `zero=${histogram.bins[1].count}, nonzero=${nonzeroCount}, pages=${pageRanges.length}, ` +
+          `zCard=${tCard - t0}ms, search=${tSearch - tCard}ms, paginate=${Date.now() - tSearch}ms)`
+        );
+      }
+    } else {
+      // Mega-subreddit fallback: binary search remaining bin boundaries in parallel + 1 RPC for exact median
+      const midLow = firstPositiveRank + Math.floor((expectedNonzero - 1) / 2);
+      const midHigh = firstPositiveRank + Math.floor(expectedNonzero / 2);
+
+      const [thresholdRanks, medianItems] = await Promise.all([
+        Promise.all([
+          ...POSITIVE_BIN_UPPER_BOUNDS.map((bound) =>
+            findFirstRank(redis, firstPositiveRank, total, (s) => s > bound)
+          ),
+          findFirstRank(redis, firstPositiveRank, total, (s) => s >= 1),
+        ]),
+        redis.zRange(USERS_KEY, midLow, midHigh, { by: 'rank' }),
+      ]);
+
+      const boundaries = [firstPositiveRank, ...thresholdRanks, total];
+      let weightedSum = 0;
+      for (let i = 0; i < POSITIVE_BIN_MIDPOINTS.length; i++) {
+        const binCount = Math.max(0, boundaries[i + 1] - boundaries[i]);
+        histogram.bins[i + 2].count = binCount;
+        weightedSum += binCount * POSITIVE_BIN_MIDPOINTS[i];
+      }
+
+      nonzeroCount = histogram.bins.slice(2).reduce((a, b) => a + b.count, 0);
+      histogram.mean = weightedSum / nonzeroCount;
+      histogram.is_mean_estimated = true;
+
+      if (medianItems.length === 2) {
+        histogram.median = (medianItems[0].score + medianItems[1].score) / 2;
+      } else if (medianItems.length === 1) {
+        histogram.median = medianItems[0].score;
+      }
+
+      histogram.count = histogram.bins.reduce((a, b) => a + b.count, 0);
+      histogram.count_scored = histogram.count - histogram.bins[0].count;
+      logger.storage.info(
+        `Histogram binary-search fallback: ${histogram.count} users (unscored=${histogram.bins[0].count}, ` +
+        `zero=${histogram.bins[1].count}, nonzero=${nonzeroCount}, zCard=${tCard - t0}ms, ` +
+        `total=${Date.now() - t0}ms)`
+      );
     }
   }
 
   // Log summary to console
   let txt = `Histogram summary (${Date.now() - t0}ms):\n` +
-    `Tracked Users: ${histogram.count} / ${count}${
+    `Tracked Users: ${histogram.count} / ${total}${
       histogram.is_complete ? "" : " (Warning! Failed to process all users)"
     }\n` +
     `Unscored Users: ${histogram.bins[0].count}\n` +
     `Scored Users: ${histogram.count_scored}\n` +
-    `Nonzero Scored Users: ${nonzeroUsers.length}\n` +
-    `Mean (Nonzero): ${histogram.mean}\n` +
+    `Nonzero Scored Users: ${nonzeroCount}\n` +
+    `Mean (Nonzero${histogram.is_mean_estimated ? ", estimated" : ""}): ${histogram.mean}\n` +
     `Median (Nonzero): ${histogram.median}\n` +
     `-----------------\n`;
   histogram.bins.slice(1).forEach(bin => {
