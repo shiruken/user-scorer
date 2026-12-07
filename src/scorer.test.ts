@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MIN_NUM_COMMENTS, SCORE_PLACEHOLDER } from "./constants.js";
-import { calculateScore } from "./scorer.js";
+import { calculateScore, formatScore } from "./scorer.js";
 import type { UserData } from "./types.js";
 
 function makeUserData(commentIds: string[], removedCommentIds: string[] = []): UserData {
@@ -52,6 +52,30 @@ describe("scorer", () => {
       const ids = ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"];
       const data = makeUserData(ids, ["t1_1", "t1_unknown1", "t1_unknown2"]);
       expect(calculateScore(data, 10)).toBe(0.2);
+    });
+  });
+
+  describe("formatScore", () => {
+    it("formats whole and trailing-zero scores with at least one decimal place", () => {
+      expect(formatScore(0)).toBe("0.0");
+      expect(formatScore(1)).toBe("1.0");
+      expect(formatScore(0.4)).toBe("0.4");
+      expect(formatScore(0.5, 3)).toBe("0.5");
+      expect(formatScore(1, 3)).toBe("1.0");
+    });
+
+    it("rounds long floating-point decimals deterministically up to maxDecimals", () => {
+      expect(formatScore(1 / 3)).toBe("0.33");
+      expect(formatScore(2 / 3)).toBe("0.67");
+      expect(formatScore(1 / 29)).toBe("0.03");
+      expect(formatScore(0.01, 3)).toBe("0.01");
+      expect(formatScore(0.5214763199996036, 3)).toBe("0.521");
+      expect(formatScore(0.5263157894736842, 3)).toBe("0.526");
+      expect(formatScore(0.8333333333333334, 3)).toBe("0.833");
+    });
+
+    it("normalizes negative zero to 0.0", () => {
+      expect(formatScore(-0.0001)).toBe("0.0");
     });
   });
 });
