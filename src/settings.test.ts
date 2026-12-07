@@ -199,5 +199,32 @@ describe("settings", () => {
 
       expect(result).toEqual(DEFAULT_APP_SETTINGS);
     });
+
+    it("falls back to defaults for out-of-range or invalid stored numeric settings", async () => {
+      const getAll = vi.fn().mockResolvedValue({
+        numComments: 0,
+        reportComments: true,
+        reportThreshold: -0.5,
+        filterComments: true,
+        filterThreshold: Number.NaN,
+        removeComments: true,
+        removeThreshold: 1.5,
+        ignoredMods: "mod1",
+      });
+      const settingsClient = { getAll } as unknown as SettingsClient;
+
+      const result = await getAppSettings(settingsClient);
+
+      expect(result).toEqual({
+        numComments: DEFAULT_APP_SETTINGS.numComments,
+        reportComments: true,
+        reportThreshold: DEFAULT_APP_SETTINGS.reportThreshold,
+        filterComments: true,
+        filterThreshold: DEFAULT_APP_SETTINGS.filterThreshold,
+        removeComments: true,
+        removeThreshold: DEFAULT_APP_SETTINGS.removeThreshold,
+        ignoredMods: "mod1",
+      });
+    });
   });
 });

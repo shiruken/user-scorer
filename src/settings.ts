@@ -109,7 +109,7 @@ function validateNumComments(event: SettingsFormFieldValidatorEvent<number>): vo
 }
 
 /**
- * Validates report and remove threshold values from app configuration
+ * Validates report, filter, and remove threshold values from app configuration
  * @param event A SettingsFormFieldValidatorEvent object
  * @returns Returns a string containing an error message if invalid
  */
@@ -158,6 +158,20 @@ export function parseIgnoredMods(ignoredMods: string | undefined): Set<string> {
   return new Set(mods);
 }
 
+function resolveNumComments(value: number | undefined): number {
+  if (value === undefined || !Number.isInteger(value) || value < MIN_NUM_COMMENTS || value > MAX_ITEMS) {
+    return DEFAULT_APP_SETTINGS.numComments;
+  }
+  return value;
+}
+
+function resolveThreshold(value: number | undefined, fallback: number): number {
+  if (value === undefined || Number.isNaN(value) || value < 0 || value > 1) {
+    return fallback;
+  }
+  return value;
+}
+
 /**
  * Read current app installation settings with safe defaults
  * @param settings A SettingsClient object
@@ -166,13 +180,13 @@ export function parseIgnoredMods(ignoredMods: string | undefined): Set<string> {
 export async function getAppSettings(settings: SettingsClient): Promise<AppSettings> {
   const raw = (await settings.getAll()) as Partial<AppSettings>;
   return {
-    numComments: raw.numComments ?? DEFAULT_APP_SETTINGS.numComments,
+    numComments: resolveNumComments(raw.numComments),
     reportComments: raw.reportComments ?? DEFAULT_APP_SETTINGS.reportComments,
-    reportThreshold: raw.reportThreshold ?? DEFAULT_APP_SETTINGS.reportThreshold,
+    reportThreshold: resolveThreshold(raw.reportThreshold, DEFAULT_APP_SETTINGS.reportThreshold),
     filterComments: raw.filterComments ?? DEFAULT_APP_SETTINGS.filterComments,
-    filterThreshold: raw.filterThreshold ?? DEFAULT_APP_SETTINGS.filterThreshold,
+    filterThreshold: resolveThreshold(raw.filterThreshold, DEFAULT_APP_SETTINGS.filterThreshold),
     removeComments: raw.removeComments ?? DEFAULT_APP_SETTINGS.removeComments,
-    removeThreshold: raw.removeThreshold ?? DEFAULT_APP_SETTINGS.removeThreshold,
+    removeThreshold: resolveThreshold(raw.removeThreshold, DEFAULT_APP_SETTINGS.removeThreshold),
     ignoredMods: raw.ignoredMods ?? DEFAULT_APP_SETTINGS.ignoredMods,
   };
 }

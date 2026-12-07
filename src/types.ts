@@ -34,8 +34,8 @@ export type UserData = {
   removed_comment_ids: string[];
   /** Current User Score */
   score: number;
-  /** numComments app setting when the current User Score was calculated*/
-  numComments_for_score: number,
+  /** numComments app setting when the current User Score was calculated */
+  numComments_for_score: number;
 };
 
 /**
@@ -43,20 +43,20 @@ export type UserData = {
  */
 export type Histogram = {
   /** Total number of users tracked by User Scorer */
-  count: number,
+  count: number;
   /** Total number of users with assigned User Scores */
-  count_scored: number,
+  count_scored: number;
   /** Array of histogram bins */
   bins: {
     /** Formatted bin label for printing */
-    label: string,
+    label: string;
     /** Frequency count of the bin */
-    count: number,
-  }[],
+    count: number;
+  }[];
   /** Flag indicating whether the full data was processed */
-  is_complete: boolean,
+  is_complete: boolean;
   /** Mean value of scored users */
-  mean: number,
+  mean: number;
   /** Median value of scored users */
-  median: number,
-}
+  median: number;
+};
