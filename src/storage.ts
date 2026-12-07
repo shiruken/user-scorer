@@ -1,6 +1,7 @@
 import { RedisClient } from "@devvit/public-api";
 import { MAX_ITEMS, SCORE_PLACEHOLDER, USERS_KEY } from "./constants.js";
 import { logger } from "./logger.js";
+import { formatScore } from "./scorer.js";
 import { Histogram, UserData } from "./types.js";
 
 /** Maximum number of sorted-set entries fetched per `zRange(..., { by: 'rank' })` call */
@@ -373,8 +374,8 @@ export async function getHistogram(redis: RedisClient): Promise<Histogram> {
     `Unscored Users: ${histogram.bins[0].count}\n` +
     `Scored Users: ${histogram.count_scored}\n` +
     `Nonzero Scored Users: ${nonzeroCount}\n` +
-    `Mean (Nonzero): ${histogram.mean}\n` +
-    `Median (Nonzero): ${histogram.median}\n` +
+    `Mean (Nonzero): ${formatScore(histogram.mean, 3)}\n` +
+    `Median (Nonzero): ${formatScore(histogram.median, 3)}\n` +
     `-----------------\n`;
   histogram.bins.slice(1).forEach(bin => {
     txt += `${bin.label}: ${bin.count}\n`;

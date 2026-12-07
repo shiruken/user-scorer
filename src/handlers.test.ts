@@ -50,6 +50,7 @@ function makeMockCommentAPI(overrides: Record<string, unknown> = {}) {
   return {
     id: "t1_new",
     authorName: "testuser",
+    subredditName: "testsub",
     removed: false,
     spam: false,
     remove: vi.fn().mockResolvedValue(undefined),
@@ -632,24 +633,30 @@ describe("handlers", () => {
   });
 
   describe("onModAction", () => {
-    it("throws when action, targetComment, targetUser, or moderator is missing", async () => {
-      const { context } = createMockContext();
+    it("warns and skips when action, targetComment, targetUser, or moderator is missing", async () => {
+      const { context, redis } = createMockContext();
 
-      await expect(
-        onModAction(makeModActionEvent({ action: undefined }), context)
-      ).rejects.toThrow("Missing `action` in onModAction");
+      await onModAction(makeModActionEvent({ action: undefined }), context);
+      expect(console.warn).toHaveBeenCalledWith(
+        "[modaction] Missing action in ModAction event; skipping"
+      );
 
-      await expect(
-        onModAction(makeModActionEvent({ targetComment: undefined }), context)
-      ).rejects.toThrow("Missing `comment` in onModAction");
+      await onModAction(makeModActionEvent({ targetComment: undefined }), context);
+      expect(console.warn).toHaveBeenCalledWith(
+        "[modaction] Missing targetComment in removecomment ModAction event; skipping"
+      );
 
-      await expect(
-        onModAction(makeModActionEvent({ targetUser: undefined }), context)
-      ).rejects.toThrow("Missing `user` in onModAction");
+      await onModAction(makeModActionEvent({ targetUser: undefined }), context);
+      expect(console.warn).toHaveBeenCalledWith(
+        "[modaction] Missing targetUser in removecomment ModAction event on t1_1; skipping"
+      );
 
-      await expect(
-        onModAction(makeModActionEvent({ moderator: undefined }), context)
-      ).rejects.toThrow("Missing `moderator` in onModAction");
+      await onModAction(makeModActionEvent({ moderator: undefined }), context);
+      expect(console.warn).toHaveBeenCalledWith(
+        "[modaction] Missing moderator in removecomment ModAction event on t1_1; skipping"
+      );
+
+      expect(redis.hGetAll).not.toHaveBeenCalled();
     });
 
     it("ignores non-comment removal/approval mod actions", async () => {
@@ -772,7 +779,7 @@ describe("handlers", () => {
         score: 0,
         numComments_for_score: 10,
       };
-      const { context, store, redis } = createMockContext({
+      const { context, store, redis, settings } = createMockContext({
         settings: { ignoredMods: "AutoModerator" },
         userHashes: { testuser: makeHashFromUserData(existing) },
       });
@@ -781,6 +788,7 @@ describe("handlers", () => {
         makeModActionEvent({ action: "removecomment", targetComment: { id: "t1_1" } as never }),
         context
       );
+      expect(settings.getAll).toHaveBeenCalledTimes(1);
       expect(JSON.parse(store.testuser.removed_comment_ids)).toEqual(["t1_1"]);
       expect(Number(store.testuser.score)).toBe(0.2);
       expect(console.info).toHaveBeenCalledWith(
@@ -990,11 +998,41 @@ describe("handlers", () => {
       expect(redis.hGetAll).not.toHaveBeenCalled();
       expect(ui.showToast).toHaveBeenCalledWith({
         appearance: "neutral",
-        text: "User Score unavailable (Comment author is deleted)",
+        text: "User Score unavailable (comment author is deleted)",
       });
       expect(console.info).toHaveBeenCalledWith(
         "[app] u/unknown requested score on t1_del (Author deleted)"
       );
+    });
+
+    it("shows not-tracked toast for ignored system accounts", async () => {
+      const { context, ui, redis } = createMockContext({
+        commentAPI: makeMockCommentAPI({ authorName: "AutoModerator" }),
+      });
+
+      await showUserScore({ targetId: "t1_am" } as MenuItemOnPressEvent, context);
+
+      expect(redis.hGetAll).not.toHaveBeenCalled();
+      expect(ui.showToast).toHaveBeenCalledWith({
+        appearance: "neutral",
+        text: "User Score not tracked for u/AutoModerator",
+      });
+    });
+
+    it("shows error toast when retrieving comment or user data fails", async () => {
+      const { context, reddit, ui } = createMockContext();
+      reddit.getCommentById.mockRejectedValue(new Error("reddit failure"));
+
+      await showUserScore({ targetId: "t1_err" } as MenuItemOnPressEvent, context);
+
+      expect(console.error).toHaveBeenCalledWith(
+        "[app] Error retrieving User Score for t1_err",
+        expect.any(Error)
+      );
+      expect(ui.showToast).toHaveBeenCalledWith({
+        appearance: "neutral",
+        text: "Error retrieving User Score!",
+      });
     });
 
     it("shows unassigned toast when user has no tracked comments", async () => {
@@ -1004,7 +1042,7 @@ describe("handlers", () => {
 
       expect(ui.showToast).toHaveBeenCalledWith({
         appearance: "neutral",
-        text: "User Score not yet assigned (No tracked comments)",
+        text: "u/testuser: User Score not yet assigned (no tracked comments)",
       });
     });
 
@@ -1024,7 +1062,7 @@ describe("handlers", () => {
       await showUserScore({ targetId: "t1_1" } as MenuItemOnPressEvent, ctx1);
       expect(ui1.showToast).toHaveBeenCalledWith({
         appearance: "neutral",
-        text: "User Score not yet assigned (Only 1 tracked comment)",
+        text: "u/testuser: User Score not yet assigned (only 1 tracked comment)",
       });
 
       const threeComments: UserData = {
@@ -1038,7 +1076,7 @@ describe("handlers", () => {
       await showUserScore({ targetId: "t1_1" } as MenuItemOnPressEvent, ctx3);
       expect(ui3.showToast).toHaveBeenCalledWith({
         appearance: "neutral",
-        text: "User Score not yet assigned (Only 3 tracked comments)",
+        text: "u/testuser: User Score not yet assigned (only 3 tracked comments)",
       });
     });
 
@@ -1058,7 +1096,7 @@ describe("handlers", () => {
       await showUserScore({ targetId: "t1_1" } as MenuItemOnPressEvent, ctxPlain);
       expect(uiPlain.showToast).toHaveBeenCalledWith({
         appearance: "neutral",
-        text: "User Score: 0.4 (2 of 5 recent comments removed)",
+        text: "u/testuser: User Score 0.4 (2 of 5 recent comments removed)",
       });
 
       const { context: ctxIgnored, ui: uiIgnored } = createMockContext({
@@ -1068,7 +1106,7 @@ describe("handlers", () => {
       await showUserScore({ targetId: "t1_1" } as MenuItemOnPressEvent, ctxIgnored);
       expect(uiIgnored.showToast).toHaveBeenCalledWith({
         appearance: "neutral",
-        text: "User Score: 0.4 (2* of 5 recent comments removed; actions by some mods excluded)",
+        text: "u/testuser: User Score 0.4 (2* of 5 recent comments removed; some mods ignored)",
       });
     });
 
@@ -1095,7 +1133,7 @@ describe("handlers", () => {
       expect(redis.zAdd).toHaveBeenCalledWith(USERS_KEY, { member: "testuser", score: 0.2 });
       expect(ui.showToast).toHaveBeenCalledWith({
         appearance: "neutral",
-        text: "User Score: 0.2 (1 of 5 recent comments removed)",
+        text: "u/testuser: User Score 0.2 (1 of 5 recent comments removed)",
       });
     });
   });
@@ -1227,7 +1265,7 @@ describe("handlers", () => {
       expect(bodyZero).not.toContain("* Mean Score");
     });
 
-    it("shows error toast when sending report modmail fails", async () => {
+    it("shows error toast when sending report modmail or loading histogram fails", async () => {
       const { context, reddit, ui } = createMockContext({
         sortedUsers: [{ member: "u1", score: 1 }],
       });
@@ -1236,10 +1274,20 @@ describe("handlers", () => {
       await generateReport({} as MenuItemOnPressEvent, context);
 
       expect(console.error).toHaveBeenCalledWith(
-        "[report] Error sending report modmail",
+        "[report] Error generating report",
         expect.any(Error)
       );
       expect(ui.showToast).toHaveBeenCalledWith({
+        appearance: "neutral",
+        text: "Error generating report!",
+      });
+
+      const { context: ctxRedisErr, redis, ui: uiRedisErr } = createMockContext();
+      redis.zCard.mockRejectedValue(new Error("redis down"));
+
+      await generateReport({} as MenuItemOnPressEvent, ctxRedisErr);
+
+      expect(uiRedisErr.showToast).toHaveBeenCalledWith({
         appearance: "neutral",
         text: "Error generating report!",
       });
