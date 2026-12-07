@@ -56,6 +56,7 @@ function formatLogScore(score: number): string {
 
 /**
  * Execute a comment moderation action (`remove` or `filter`) with one retry on transient Reddit API errors
+ * @returns `true` if the action succeeded, `false` if all attempts failed
  */
 async function retryCommentAction(
   labels: { past: string; gerund: string },
@@ -63,12 +64,12 @@ async function retryCommentAction(
   username: string,
   score: number,
   action: () => Promise<void>
-): Promise<void> {
+): Promise<boolean> {
   for (let attempt = 1; attempt <= ACTION_ATTEMPTS; attempt++) {
     try {
       await action();
       logger.comment.info(`u/${username}: ${labels.past} ${commentId} (score=${formatLogScore(score)})`);
-      return;
+      return true;
     } catch (e) {
       logger.comment.error(
         `u/${username}: Error ${labels.gerund} ${commentId} (attempt ${attempt}/${ACTION_ATTEMPTS})`,
@@ -79,6 +80,7 @@ async function retryCommentAction(
       }
     }
   }
+  return false;
 }
 
 /**
@@ -133,15 +135,12 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
 
       if (shouldReport || shouldFilter || shouldRemove) {
         const commentAPI = await context.reddit.getCommentById(comment.id);
-        let actionReason = "";
-        if (shouldReport || shouldFilter) {
-          const score_fmt = formatScore(data.score, 2);
-          const num_recent_comments = Math.min(data.comment_ids.length, settings.numComments);
-          const num_recent_removed = Math.round(num_recent_comments * data.score);
-          actionReason =
-            `Bad User Score (${score_fmt}: ${num_recent_removed}${flag_ignored} ` +
-            `of ${num_recent_comments} recent comments removed)`;
-        }
+        const score_fmt = formatScore(data.score, 2);
+        const num_recent_comments = Math.min(data.comment_ids.length, settings.numComments);
+        const num_recent_removed = Math.round(num_recent_comments * data.score);
+        const actionReason =
+          `Bad User Score (${score_fmt}: ${num_recent_removed}${flag_ignored} ` +
+          `of ${num_recent_comments} recent comments removed)`;
 
         // Report
         if (shouldReport) {
@@ -154,13 +153,23 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
         // Remove (takes precedence over filter when both trigger)
         if (shouldRemove) {
           if (!commentAPI.removed && !commentAPI.spam) {
-            await retryCommentAction(
+            const removed = await retryCommentAction(
               { past: "Removed", gerund: "removing" },
               commentAPI.id,
               user.name,
               data.score,
               () => commentAPI.remove()
             );
+            if (removed) {
+              await commentAPI
+                .addRemovalNote({
+                  reasonId: "",
+                  modNote: actionReason,
+                })
+                .catch((e) =>
+                  logger.comment.error(`u/${user.name}: Error adding removal note to ${commentAPI.id}`, e)
+                );
+            }
           } else {
             logger.comment.debug(`u/${user.name}: ${commentAPI.id} is already removed, skipping`);
           }

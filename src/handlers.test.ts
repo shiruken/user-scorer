@@ -54,6 +54,7 @@ function makeMockCommentAPI(overrides: Record<string, unknown> = {}) {
     removed: false,
     spam: false,
     remove: vi.fn().mockResolvedValue(undefined),
+    addRemovalNote: vi.fn().mockResolvedValue(undefined),
     filter: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   };
@@ -364,7 +365,38 @@ describe("handlers", () => {
 
       expect(reddit.report).toHaveBeenCalledTimes(1);
       expect(commentAPI.remove).toHaveBeenCalledTimes(1);
+      expect(commentAPI.addRemovalNote).toHaveBeenCalledWith({
+        reasonId: "",
+        modNote: "Bad User Score (0.6: 3 of 5 recent comments removed)",
+      });
       expect(commentAPI.filter).not.toHaveBeenCalled();
+    });
+
+    it("logs error and still tracks comment when addRemovalNote fails after removal", async () => {
+      const existing: UserData = {
+        id: "t2_user1",
+        name: "testuser",
+        comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
+        removed_comment_ids: ["t1_1", "t1_2", "t1_3"],
+        score: 0.6,
+        numComments_for_score: 10,
+      };
+      const commentAPI = makeMockCommentAPI({
+        addRemovalNote: vi.fn().mockRejectedValue(new Error("note failed")),
+      });
+      const { context, redis } = createMockContext({
+        settings: { reportComments: false, removeComments: true, removeThreshold: 0.6 },
+        userHashes: { testuser: makeHashFromUserData(existing) },
+        commentAPI,
+      });
+
+      await expect(onCommentSubmit(makeCommentSubmitEvent(), context)).resolves.toBeUndefined();
+      expect(commentAPI.remove).toHaveBeenCalledTimes(1);
+      expect(console.error).toHaveBeenCalledWith(
+        "[comment] u/testuser: Error adding removal note to t1_new",
+        expect.any(Error)
+      );
+      expect(redis.hSet).toHaveBeenCalled();
     });
 
     it("filters comment to Mod Queue when filterComments is enabled and score >= filterThreshold", async () => {
@@ -610,6 +642,7 @@ describe("handlers", () => {
         "[comment] u/testuser: Error removing t1_new (attempt 2/2)",
         expect.any(Error)
       );
+      expect(commentAPI.addRemovalNote).not.toHaveBeenCalled();
       expect(redis.hSet).toHaveBeenCalled();
     });
 
