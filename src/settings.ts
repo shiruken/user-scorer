@@ -19,7 +19,7 @@ export const settings: SettingsFormField[] = [
         type: 'boolean',
         name: 'reportComments',
         label: 'Enable Reporting',
-        helpText: 'Report comments that meet the Report Threshold for moderator review',
+        helpText: 'Report comments that meet the Report Threshold for moderator review (ignored if Comment Filtering or Comment Removal also triggers)',
         defaultValue: true,
       },
       {

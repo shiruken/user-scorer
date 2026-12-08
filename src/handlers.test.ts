@@ -344,7 +344,7 @@ describe("handlers", () => {
       });
     });
 
-    it("removes comment when removeComments is enabled and score >= removeThreshold", async () => {
+    it("removes comment without reporting or filtering when removeComments triggers", async () => {
       const existing: UserData = {
         id: "t2_user1",
         name: "testuser",
@@ -357,6 +357,8 @@ describe("handlers", () => {
         settings: {
           reportComments: true,
           reportThreshold: 0.4,
+          filterComments: true,
+          filterThreshold: 0.5,
           removeComments: true,
           removeThreshold: 0.6,
         },
@@ -365,13 +367,13 @@ describe("handlers", () => {
 
       await onCommentSubmit(makeCommentSubmitEvent(), context);
 
-      expect(reddit.report).toHaveBeenCalledTimes(1);
+      expect(reddit.report).not.toHaveBeenCalled();
+      expect(commentAPI.filter).not.toHaveBeenCalled();
       expect(commentAPI.remove).toHaveBeenCalledTimes(1);
       expect(commentAPI.addRemovalNote).toHaveBeenCalledWith({
         reasonId: "",
         modNote: "Bad User Score (0.6: 3 of 5 recent comments removed)",
       });
-      expect(commentAPI.filter).not.toHaveBeenCalled();
     });
 
     it("logs error and still tracks comment when addRemovalNote fails after removal", async () => {
@@ -431,30 +433,32 @@ describe("handlers", () => {
       expect(console.info).toHaveBeenCalledWith("[comment] u/testuser: Filtered t1_new (score=0.6)");
     });
 
-    it("prefers remove over filter when both filterComments and removeComments trigger", async () => {
+    it("prefers filter over report when both reportComments and filterComments trigger", async () => {
       const existing: UserData = {
         id: "t2_user1",
         name: "testuser",
         comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4", "t1_5"],
-        removed_comment_ids: ["t1_1", "t1_2", "t1_3", "t1_4"],
-        score: 0.8,
+        removed_comment_ids: ["t1_1", "t1_2", "t1_3"],
+        score: 0.6,
         numComments_for_score: 10,
       };
-      const { context, commentAPI } = createMockContext({
+      const { context, reddit, commentAPI } = createMockContext({
         settings: {
-          reportComments: false,
+          reportComments: true,
+          reportThreshold: 0.4,
           filterComments: true,
           filterThreshold: 0.5,
           removeComments: true,
-          removeThreshold: 0.6,
+          removeThreshold: 0.8,
         },
         userHashes: { testuser: makeHashFromUserData(existing) },
       });
 
       await onCommentSubmit(makeCommentSubmitEvent(), context);
 
-      expect(commentAPI.remove).toHaveBeenCalledTimes(1);
-      expect(commentAPI.filter).not.toHaveBeenCalled();
+      expect(reddit.report).not.toHaveBeenCalled();
+      expect(commentAPI.remove).not.toHaveBeenCalled();
+      expect(commentAPI.filter).toHaveBeenCalledTimes(1);
     });
 
     it("skips reporting, filtering, and removing when comment is already removed, spam, approved, or deleted", async () => {
@@ -716,29 +720,38 @@ describe("handlers", () => {
         score: 0.8,
         numComments_for_score: 10,
       };
+
+      // Report error path
+      const { context: ctxReport, reddit: redditReport, redis: redisReport } = createMockContext({
+        settings: { reportComments: true, reportThreshold: 0.4, removeComments: false },
+        userHashes: { testuser: makeHashFromUserData(existing) },
+      });
+      redditReport.report.mockRejectedValue(new Error("report failed"));
+      await expect(onCommentSubmit(makeCommentSubmitEvent(), ctxReport)).resolves.toBeUndefined();
+      expect(console.error).toHaveBeenCalledWith(
+        "[comment] u/testuser: Error reporting t1_new",
+        expect.any(Error)
+      );
+      expect(redisReport.hSet).toHaveBeenCalled();
+
+      // Persistent remove error path
       const commentAPI = makeMockCommentAPI({
         remove: vi.fn().mockRejectedValue(new Error("remove failed")),
       });
-      const { context, reddit, redis } = createMockContext({
+      const { context: ctxRemove, redis: redisRemove } = createMockContext({
         settings: {
-          reportComments: true,
-          reportThreshold: 0.4,
+          reportComments: false,
           removeComments: true,
           removeThreshold: 0.6,
         },
         userHashes: { testuser: makeHashFromUserData(existing) },
         commentAPI,
       });
-      reddit.report.mockRejectedValue(new Error("report failed"));
 
-      const promise = onCommentSubmit(makeCommentSubmitEvent(), context);
+      const promise = onCommentSubmit(makeCommentSubmitEvent(), ctxRemove);
       await vi.advanceTimersByTimeAsync(1000);
       await expect(promise).resolves.toBeUndefined();
 
-      expect(console.error).toHaveBeenCalledWith(
-        "[comment] u/testuser: Error reporting t1_new",
-        expect.any(Error)
-      );
       expect(console.error).toHaveBeenCalledWith(
         "[comment] u/testuser: Error removing t1_new (attempt 1/2)",
         expect.any(Error)
@@ -748,7 +761,7 @@ describe("handlers", () => {
         expect.any(Error)
       );
       expect(commentAPI.addRemovalNote).not.toHaveBeenCalled();
-      expect(redis.hSet).toHaveBeenCalled();
+      expect(redisRemove.hSet).toHaveBeenCalled();
     });
 
     it("trims tracked comments when exceeding MAX_ITEMS", async () => {

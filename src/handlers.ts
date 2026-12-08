@@ -254,15 +254,7 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
       return;
     }
 
-    // Report
-    if (shouldReport) {
-      await context.reddit
-        .report(commentAPI, { reason: actionReason })
-        .then(() => logger.comment.info(`u/${user.name}: Reported ${commentAPI.id} (score=${formatLogScore(actionScore)})`))
-        .catch((e) => logger.comment.error(`u/${user.name}: Error reporting ${commentAPI.id}`, e));
-    }
-
-    // Remove (takes precedence over filter when both trigger)
+    // Execute only the highest-severity triggered action: Remove > Filter > Report
     if (shouldRemove) {
       const removed = await retryCommentAction(
         { past: "Removed", gerund: "removing" },
@@ -289,6 +281,11 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
         actionScore,
         () => commentAPI.filter({ reason: actionReason })
       );
+    } else {
+      await context.reddit
+        .report(commentAPI, { reason: actionReason })
+        .then(() => logger.comment.info(`u/${user.name}: Reported ${commentAPI.id} (score=${formatLogScore(actionScore)})`))
+        .catch((e) => logger.comment.error(`u/${user.name}: Error reporting ${commentAPI.id}`, e));
     }
   }
 }
