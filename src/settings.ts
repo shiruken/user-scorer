@@ -26,8 +26,7 @@ export const settings: SettingsFormField[] = [
         type: "number",
         name: "reportThreshold",
         label: "Report Threshold [0-1]",
-        helpText: `Report comments from users with a User Score greater than or equal ` +
-                  `to this value (should be less than the Filter and Remove Thresholds)`,
+        helpText: 'Report comments from users with a User Score greater than or equal to this value',
         defaultValue: 0.4,
         onValidate: validateThreshold,
       },
@@ -48,8 +47,7 @@ export const settings: SettingsFormField[] = [
         type: "number",
         name: "filterThreshold",
         label: "Filter Threshold [0-1]",
-        helpText: `Filter comments from users with a User Score greater than or equal ` +
-                  `to this value (should be between the Report and Remove Thresholds)`,
+        helpText: 'Filter comments from users with a User Score greater than or equal to this value',
         defaultValue: 0.5,
         onValidate: validateThreshold,
       },
@@ -70,8 +68,7 @@ export const settings: SettingsFormField[] = [
         type: "number",
         name: "removeThreshold",
         label: "Remove Threshold [0-1]",
-        helpText: `Remove comments from users with a User Score greater than or equal ` +
-                  `to this value (should be greater than the Report and Filter Thresholds)`,
+        helpText: 'Remove comments from users with a User Score greater than or equal to this value',
         defaultValue: 0.6,
         onValidate: validateThreshold,
       },
