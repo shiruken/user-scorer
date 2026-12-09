@@ -21,7 +21,7 @@ export const USERS_KEY = "#users";
 /**
  * Amount of time (in seconds) to delay processing automated ModActions
  */
-export const DELAY_MODACTION_BY = 5;
+export const DELAY_MODACTION_BY = 30;
 
 /**
  * Maximum bar length for histogram in reports
