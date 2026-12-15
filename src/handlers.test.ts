@@ -430,7 +430,9 @@ describe("handlers", () => {
       expect(commentAPI.filter).toHaveBeenCalledWith({
         reason: "Bad User Score (0.6: 3* of 5 recent comments removed)",
       });
-      expect(console.info).toHaveBeenCalledWith("[comment] u/testuser: Filtered t1_new (score=0.6)");
+      expect(console.info).toHaveBeenCalledWith(
+        "[comment] u/testuser: Filtered t1_new (score=0.6, comments=6, removed=3*)"
+      );
     });
 
     it("prefers filter over report when both reportComments and filterComments trigger", async () => {
@@ -653,7 +655,9 @@ describe("handlers", () => {
         "[comment] u/testuser: Error filtering t1_new (attempt 1/2)",
         expect.any(Error)
       );
-      expect(console.info).toHaveBeenCalledWith("[comment] u/testuser: Filtered t1_new (score=0.6)");
+      expect(console.info).toHaveBeenCalledWith(
+        "[comment] u/testuser: Filtered t1_new (score=0.6, comments=6, removed=3)"
+      );
     });
 
     it("retries comment removal once on transient failure and succeeds on second attempt", async () => {
@@ -687,7 +691,9 @@ describe("handlers", () => {
         "[comment] u/testuser: Error removing t1_new (attempt 1/2)",
         expect.any(Error)
       );
-      expect(console.info).toHaveBeenCalledWith("[comment] u/testuser: Removed t1_new (score=0.6)");
+      expect(console.info).toHaveBeenCalledWith(
+        "[comment] u/testuser: Removed t1_new (score=0.6, comments=6, removed=3)"
+      );
     });
 
     it("recalculates score before actioning when numComments setting changed", async () => {
@@ -994,6 +1000,30 @@ describe("handlers", () => {
       expect(JSON.parse(store.testuser.removed_comment_ids)).toEqual(["t1_1", "t1_2"]);
       expect(Number(store.testuser.score)).toBe(0.4);
       expect(redis.zAdd).toHaveBeenLastCalledWith(USERS_KEY, { member: "testuser", score: 0.4 });
+    });
+
+    it("logs placeholder score=-1 when removing a comment from an unscored user", async () => {
+      const unscored: UserData = {
+        id: "t2_user1",
+        name: "testuser",
+        comment_ids: ["t1_1", "t1_2"],
+        removed_comment_ids: [],
+        score: SCORE_PLACEHOLDER,
+        numComments_for_score: 10,
+      };
+      const { context, store } = createMockContext({
+        userHashes: { testuser: makeHashFromUserData(unscored) },
+      });
+
+      await onModAction(
+        makeModActionEvent({ action: "removecomment", targetComment: { id: "t1_1" } as never }),
+        context
+      );
+
+      expect(JSON.parse(store.testuser.removed_comment_ids)).toEqual(["t1_1"]);
+      expect(console.info).toHaveBeenCalledWith(
+        "[modaction] u/testuser: removecomment by u/mod1 on t1_1 (comments=2, removed=1, score=-1)"
+      );
     });
 
     it("skips duplicate removecomment when comment is already in removed_comment_ids", async () => {

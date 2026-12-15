@@ -445,18 +445,15 @@ describe("storage", () => {
 
   describe("trimArray", () => {
     it("leaves arrays with length <= MAX_ITEMS unchanged", () => {
-      const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {});
       const exact = Array.from({ length: MAX_ITEMS }, (_, i) => `t1_${i}`);
 
       const result = trimArray([...exact]);
 
       expect(result).toHaveLength(MAX_ITEMS);
       expect(result).toEqual(exact);
-      expect(debugSpy).not.toHaveBeenCalled();
     });
 
     it("removes oldest elements from the front when array exceeds MAX_ITEMS", () => {
-      const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {});
       const items = Array.from({ length: MAX_ITEMS + 2 }, (_, i) => `t1_${i}`);
 
       const result = trimArray(items);
@@ -464,8 +461,6 @@ describe("storage", () => {
       expect(result).toHaveLength(MAX_ITEMS);
       expect(result[0]).toBe("t1_2");
       expect(result[result.length - 1]).toBe(`t1_${MAX_ITEMS + 1}`);
-      expect(debugSpy).toHaveBeenCalledWith("[debug] [storage] Purged t1_0 from tracking");
-      expect(debugSpy).toHaveBeenCalledWith("[debug] [storage] Purged t1_1 from tracking");
     });
   });
 });

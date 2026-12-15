@@ -47,7 +47,6 @@ export async function initUserData(data: UserData, redis: RedisClient): Promise<
 
   // Add to sorted set of all users
   await redis.zAdd(USERS_KEY, { member: data.name, score: data.score });
-  logger.storage.debug(`u/${data.name}: Initialized Redis storage`);
 }
 
 function parseCommentIds(raw: string | undefined, field: string, username: string): string[] {
@@ -400,9 +399,8 @@ export async function getHistogram(redis: RedisClient): Promise<Histogram> {
  * @returns Trimmed string array
  */
 export function trimArray(array: string[]): string[] {
-  while (array.length > MAX_ITEMS) {
-    const id = array.shift();
-    logger.storage.debug(`Purged ${id} from tracking`);
+  if (array.length > MAX_ITEMS) {
+    array.splice(0, array.length - MAX_ITEMS);
   }
   return array;
 }

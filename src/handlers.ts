@@ -117,13 +117,13 @@ async function retryCommentAction(
   labels: { past: string; gerund: string },
   commentId: string,
   username: string,
-  score: number,
+  logContext: string,
   action: () => Promise<void>
 ): Promise<boolean> {
   for (let attempt = 1; attempt <= ACTION_ATTEMPTS; attempt++) {
     try {
       await action();
-      logger.comment.info(`u/${username}: ${labels.past} ${commentId} (score=${formatLogScore(score)})`);
+      logger.comment.info(`u/${username}: ${labels.past} ${commentId} (${logContext})`);
       return true;
     } catch (e) {
       logger.comment.error(
@@ -204,11 +204,6 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
           `Bad User Score (${score_fmt}: ${num_recent_removed}${flag_ignored} ` +
           `of ${num_recent_comments} recent comments removed)`;
       }
-    } else {
-      logger.comment.debug(
-        `u/${user.name}: Insufficient history to action ${comment.id} ` +
-        `(comments=${data.comment_ids.length})`
-      );
     }
   } else {
     logger.comment.warn('No actions are enabled in app Installation Settings');
@@ -226,10 +221,6 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
   } else {
     await storeComments(data, context.redis);
   }
-  logger.comment.info(
-    `u/${user.name}: Added ${comment.id} (comments=${data.comment_ids.length}, ` +
-    `removed=${data.removed_comment_ids.length}${flag_ignored}, score=${formatLogScore(data.score)})`
-  );
 
   // Execute moderation actions if eligible and comment is not already moderated or deleted
   if (shouldReport || shouldFilter || shouldRemove) {
@@ -254,13 +245,17 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
       return;
     }
 
+    const actionLogContext =
+      `score=${formatLogScore(actionScore)}, comments=${data.comment_ids.length}, ` +
+      `removed=${data.removed_comment_ids.length}${flag_ignored}`;
+
     // Execute only the highest-severity triggered action: Remove > Filter > Report
     if (shouldRemove) {
       const removed = await retryCommentAction(
         { past: "Removed", gerund: "removing" },
         commentAPI.id,
         user.name,
-        actionScore,
+        actionLogContext,
         () => commentAPI.remove()
       );
       if (removed) {
@@ -278,13 +273,13 @@ export async function onCommentSubmit(event: CommentSubmit, context: TriggerCont
         { past: "Filtered", gerund: "filtering" },
         commentAPI.id,
         user.name,
-        actionScore,
+        actionLogContext,
         () => commentAPI.filter({ reason: actionReason })
       );
     } else {
       await context.reddit
         .report(commentAPI, { reason: actionReason })
-        .then(() => logger.comment.info(`u/${user.name}: Reported ${commentAPI.id} (score=${formatLogScore(actionScore)})`))
+        .then(() => logger.comment.info(`u/${user.name}: Reported ${commentAPI.id} (${actionLogContext})`))
         .catch((e) => logger.comment.error(`u/${user.name}: Error reporting ${commentAPI.id}`, e));
     }
   }
@@ -485,8 +480,6 @@ export async function onDelayedModAction(event: ScheduledJobEvent<JSONObject>, c
     throw new Error('Improper `data` in onDelayedModAction');
   }
 
-  const byMod = data.moderator ? ` by u/${data.moderator}` : "";
-  logger.scheduler.debug(`u/${data.username}: Beginning delayed processing of ${data.action}${byMod} on ${data.comment_id}`);
   await processModAction(undefined, data.action, data.username, data.comment_id, context, data.moderator);
 }
 
